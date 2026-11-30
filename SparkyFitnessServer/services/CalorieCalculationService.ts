@@ -66,15 +66,16 @@ async function prepareCalorieEstimator(
   exercise: CalorieExercise,
   userId: string
 ): Promise<PreparedCalorieEstimator> {
-  // If exercise has a pre-defined calories_per_hour, use it directly for cardio
   const categoryName =
     exercise.category && typeof exercise.category === 'object'
       ? exercise.category.name
       : exercise.category;
   const category = categoryName ? categoryName.toLowerCase() : 'default';
-  if (category === 'cardio' && exercise.calories_per_hour) {
-    const caloriesPerHour = Number(exercise.calories_per_hour);
-    return () => caloriesPerHour;
+  // A positive library rate wins for every category. 0, null or missing means
+  // "no rate set", so the MET estimate below still applies.
+  const libraryRate = Number(exercise.calories_per_hour);
+  if (Number.isFinite(libraryRate) && libraryRate > 0) {
+    return () => libraryRate;
   }
   let userWeightKg = 70; // Default to 70kg if user weight not found
   let age = 30; // Default age
