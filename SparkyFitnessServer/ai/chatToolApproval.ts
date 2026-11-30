@@ -34,7 +34,12 @@ export const DESTRUCTIVE_ACTIONS: Readonly<Record<string, readonly string[]>> =
   {
     sparky_manage_allergens: ['remove_allergen'],
     sparky_manage_custom_nutrients: ['delete_custom_nutrient'],
-    sparky_manage_exercise: ['delete_exercise_entry', 'delete_workout_preset'],
+    sparky_manage_exercise: [
+      'delete_exercise',
+      'delete_exercise_entry',
+      'remove_exercise_image',
+      'delete_workout_preset',
+    ],
     sparky_manage_favorites: ['remove_favorite'],
     sparky_manage_food: ['delete_entry', 'delete_food'],
     sparky_food_assistant_state: ['forget_preference', 'cancel_task'],
