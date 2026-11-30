@@ -1,5 +1,6 @@
 import { z } from 'zod/v4';
 import {
+  clientRequestIdSchema,
   isDayString,
   MIN_MEASURED_BMR_KCAL,
   MAX_MEASURED_BMR_KCAL,
@@ -125,8 +126,15 @@ export const UpsertWaterIntakeBodySchema = z
     ),
     container_id: nullableOptionalLegacyNumber,
     user_id: optionalLegacyString,
+    // Replay key from the mobile offline queue. One key names one drink, so it
+    // is only accepted with a single "+" press.
+    client_id: clientRequestIdSchema.optional(),
   })
-  .loose();
+  .loose()
+  .refine((body) => body.client_id === undefined || body.change_drinks === 1, {
+    path: ['client_id'],
+    message: 'client_id is only valid when change_drinks is 1',
+  });
 
 export type UpsertWaterIntakeBody = z.infer<typeof UpsertWaterIntakeBodySchema>;
 
@@ -139,6 +147,27 @@ export const UpdateWaterIntakeBodySchema = z
   .loose();
 
 export type UpdateWaterIntakeBody = z.infer<typeof UpdateWaterIntakeBodySchema>;
+
+// A one-off amount with no container (#3734): the same client_id replay-key
+// contract as UpsertWaterIntakeBodySchema, carrying the millilitre amount
+// directly instead of a container-derived press count.
+export const LogWaterIntakeAmountBodySchema = z
+  .object({
+    entry_date: requiredLegacyString('entry_date'),
+    // water_intake_entries.water_ml is numeric(10,3); without the max an
+    // oversized amount reaches the database as a 500 overflow instead of a
+    // 400 here.
+    water_ml: z.preprocess(
+      coerceLegacyNumber,
+      z.number().positive().max(9999999.999)
+    ),
+    client_id: clientRequestIdSchema.optional(),
+  })
+  .loose();
+
+export type LogWaterIntakeAmountBody = z.infer<
+  typeof LogWaterIntakeAmountBodySchema
+>;
 
 export const UpsertCheckInBodySchema = z
   .object({

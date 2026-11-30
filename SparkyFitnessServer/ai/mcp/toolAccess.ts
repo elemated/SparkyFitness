@@ -57,6 +57,7 @@ export const MCP_TOOL_READ_ACCESS: Readonly<Record<string, ToolReadAccess>> = {
   sparky_search_foods: 'read',
   sparky_get_food_diary: 'read',
   sparky_get_nutrition_summary: 'read',
+  sparky_get_day_status: 'read',
   sparky_get_recent_food_entries: 'read',
   sparky_get_food_usage: 'read',
   sparky_manage_favorites: ['list_favorites'],
@@ -71,6 +72,7 @@ export const MCP_TOOL_READ_ACCESS: Readonly<Record<string, ToolReadAccess>> = {
     'get_water_container',
   ],
   sparky_get_caffeine_kinetics: 'read',
+  sparky_get_blood_alcohol: 'read',
   sparky_manage_allergens: ['list_allergens'],
   sparky_get_barcode: 'read',
   // check-in

@@ -1,17 +1,20 @@
 import type { QueryClient } from '@tanstack/react-query';
 import {
+  bloodAlcoholRootQueryKey,
   exerciseHistoryResetQueryKey,
   glucoseSamplesQueryKeyRoot,
   glucoseContextQueryKeyRoot,
   customMeasurementsRootQueryKey,
   skinTemperatureQueryKeyRoot,
   sleepDayQueryKeyRoot,
+  sleepNeedQueryKey,
   sleepRangeQueryKeyRoot,
   vo2MaxRangeQueryKeyRoot,
   heartRateRangeQueryKeyRoot,
   heartRateReportQueryKeyRoot,
   heartRateSamplesQueryKeyRoot,
   heartRateDaySleepQueryKeyRoot,
+  shoesQueryKey,
 } from './queryKeys';
 
 const dailySummaryQueryFamily = ['dailySummary'] as const;
@@ -28,6 +31,8 @@ export function refreshHealthSyncCache(queryClient: QueryClient) {
   void queryClient.invalidateQueries({ queryKey: dailySummaryQueryFamily });
   void queryClient.invalidateQueries({ queryKey: ['goalsRange'] });
   void queryClient.invalidateQueries({ queryKey: measurementsQueryFamily });
+  // The blood alcohol estimate reads the latest weight and height.
+  void queryClient.invalidateQueries({ queryKey: bloodAlcoholRootQueryKey });
   void queryClient.invalidateQueries({
     queryKey: measurementsRangeQueryFamily,
   });
@@ -36,6 +41,8 @@ export function refreshHealthSyncCache(queryClient: QueryClient) {
   // restart (reload) refetches /api/sleep.
   void queryClient.invalidateQueries({ queryKey: sleepDayQueryKeyRoot });
   void queryClient.invalidateQueries({ queryKey: sleepRangeQueryKeyRoot });
+  // Sleep need reads the same sleep plus the workouts synced alongside it.
+  void queryClient.invalidateQueries({ queryKey: sleepNeedQueryKey });
   // Sleeping wrist temperature is written with the night's sleep.
   void queryClient.invalidateQueries({
     queryKey: skinTemperatureQueryKeyRoot,
@@ -44,6 +51,9 @@ export function refreshHealthSyncCache(queryClient: QueryClient) {
   void queryClient.invalidateQueries({
     queryKey: heartRateDaySleepQueryKeyRoot,
   });
+  // The server links synced runs to the default pair of shoes, so the pairs'
+  // mileage changes with the workouts this sync uploaded.
+  void queryClient.invalidateQueries({ queryKey: shoesQueryKey });
   // VO2 max arrives in the same sync as a custom measurement.
   void queryClient.invalidateQueries({ queryKey: vo2MaxRangeQueryKeyRoot });
   // Resting heart rate and recovery arrive in the same sync; the report's

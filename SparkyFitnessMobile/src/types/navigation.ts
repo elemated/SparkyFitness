@@ -1,3 +1,4 @@
+import type { RecipeImportPickerTarget } from '../services/recipeImportSelection';
 import type { BarcodeLookupContext } from '../utils/barcodeFoods';
 import type { RunSummaryParams } from '../utils/runSummary';
 import type { NavigatorScreenParams } from '@react-navigation/native';
@@ -43,7 +44,7 @@ import type {
   FoodUnitSelectionResult,
   FoodUnitVariant,
 } from './foodUnitVariants';
-import type { Meal, MealIngredientDraft } from './meals';
+import type { Meal, MealFood, MealIngredientDraft } from './meals';
 import type { MealPlanPickerTarget, MealPlanTemplate } from './mealPlans';
 import type { WorkoutPreset } from './workoutPresets';
 import type { WorkoutPlanTemplate } from './workoutPlans';
@@ -115,24 +116,40 @@ export type RootStackParamList = {
     selectedEntryIds: string[];
   };
   CycleSettings: undefined;
+  FeatureSettings: undefined;
   CycleOnboarding: undefined;
   CycleHub: undefined;
   CycleLogModal: { date?: string } | undefined;
   PregnancySetup: { pregnancy?: SharedPregnancy } | undefined;
   FoodsLibrary: undefined;
   MealsLibrary: undefined;
+  RecipeImport:
+    { providerId: string; recipeSlug: string; scope: string } | undefined;
   MealPlans: undefined;
   WorkoutPlans: undefined;
-  WorkoutPlanForm: { template?: WorkoutPlanTemplate } | undefined;
+  WorkoutPlanForm:
+    | {
+        template?: WorkoutPlanTemplate;
+        selectedExercise?: Exercise;
+        selectionNonce?: number;
+      }
+    | undefined;
+  WorkoutPlanDetail: { template: WorkoutPlanTemplate };
   RunPrograms: undefined;
-  RunProgramCalendar: undefined;
-  RunProgramWorkout: { index: number };
+  /** `programId` is the program the row was shown for; a different active program is "not in your program any more". */
+  RunProgramWorkout: { index: number; programId: string };
   RunProgramRace: { distance?: RaceDistance; raceDay?: string } | undefined;
   FitnessTest: undefined;
   FitnessTestResult: { id: string };
   RunProgramEdit: { id?: string; fromProgramId?: string } | undefined;
   PersonalRecords: undefined;
   LabResults: undefined;
+  /** The challenges the user is in, with join by code. */
+  Challenges: undefined;
+  /** One challenge's standings; `name` titles the screen until it loads. */
+  ChallengeDetail: { id: string; name?: string };
+  /** Join a challenge with an invite code; `code` prefills it. */
+  ChallengeJoin: { code?: string } | undefined;
   /** `marker` is a `LabMarker` id: `builtin:<key>` or `custom:<uuid>`. */
   LabResultDetail: { marker: string; name?: string };
   LabResultAdd: { marker?: string };
@@ -142,6 +159,7 @@ export type RootStackParamList = {
   /** `routeId` opens a saved route in the editor and saves over it. */
   RouteDraw: { routeId?: string } | undefined;
   RouteGenerate: undefined;
+  TrainingCalendar: undefined;
   WatchRunLive: undefined;
   MealPlanForm: { template?: MealPlanTemplate; initialMeal?: Meal } | undefined;
   // #2115, Phase 12: mobile-only water-container CRUD.
@@ -210,9 +228,16 @@ export type RootStackParamList = {
     | {
         date?: string;
         pickerMode?: FoodPickerMode;
+        recipeImportTarget?: RecipeImportPickerTarget;
         /** Optional canonical meal type id to pre-select when logging. */
         mealTypeId?: string;
         mealPlanTarget?: MealPlanPickerTarget;
+        /**
+         * Route to pop back to after a logged food/meal is saved, so the
+         * entry returns to the screen it came from (e.g. a meal-type view)
+         * rather than the diary root. Threaded through to FoodEntryAdd.
+         */
+        returnRoute?: keyof RootStackParamList;
       }
     | undefined;
   FoodEntryAdd: {
@@ -228,10 +253,14 @@ export type RootStackParamList = {
     selectedVariantOverride?: FoodUnitVariant;
     pickerMode?: FoodPickerMode;
     ingredientIndex?: number;
+    recipeImportTarget?: RecipeImportPickerTarget;
     returnDepth?: number;
+    /** Route to pop back to after a logged food/meal is saved. */
+    returnRoute?: keyof RootStackParamList;
     /** Optional canonical meal type id to pre-select when logging. */
     mealTypeId?: string;
     mealPlanTarget?: MealPlanPickerTarget;
+    customizedFoods?: MealFood[];
   };
   /** Multi-select batch review (#1980): the basket lives in
    * useFoodSearchSelectionStore, not route params, so no selection data
@@ -312,6 +341,7 @@ export type RootStackParamList = {
       }
     | {
         mode: 'adjust-entry-nutrition';
+        pendingNutritionLabelScan?: NutritionLabelScan;
         initialValues: Partial<FoodFormData>;
         returnTo: 'FoodEntryAdd' | 'FoodEntryView';
         returnKey: string;
@@ -350,6 +380,8 @@ export type RootStackParamList = {
         /** Preserved when the scan was started from a meal detail screen. */
         mealTypeId?: string;
         mealPlanTarget?: MealPlanPickerTarget;
+        /** Route to pop back to after a logged food/meal is saved. */
+        returnRoute?: keyof RootStackParamList;
       }
     | {
         mode: 'capture-barcode';
@@ -378,6 +410,8 @@ export type RootStackParamList = {
     returnKey: string;
     /** Set when replacing an exercise: opens on ranked alternatives. */
     replaceFor?: ExerciseReplaceContext;
+    /** Opened from the focus view: draws the suggestions as the Replace page's cards. */
+    focusStyle?: boolean;
   };
   PresetSearch:
     { selectedExercise?: Exercise; selectionNonce?: number } | undefined;
@@ -409,6 +443,8 @@ export type RootStackParamList = {
   };
   ActiveWorkout:
     { selectedExercise?: Exercise; selectionNonce?: number } | undefined;
+  // Native modal over ActiveWorkout; reads and reorders the live session.
+  WorkoutReorder: undefined;
   // Post-save celebration for a finished live workout. Renders entirely from
   // the store snapshot captured before `clearWorkout()`; only calories arrive
   // via a post-save session refetch.
@@ -431,6 +467,7 @@ export type RootStackParamList = {
     // The rest of the live placeholder inputs, so the prompt can ignore
     // values the ramp or progression filled in. Optional: older snapshots.
     previousSessionSets?: Record<string, ExerciseRecentSessionSet[]>;
+    earlierSessionSets?: Record<string, ExerciseRecentSessionSet[][]>;
     exerciseConfigs?: Record<string, LiveExerciseConfig>;
     weightUnit?: 'kg' | 'lbs';
     workoutFormat?: WorkoutFormat;
@@ -439,6 +476,8 @@ export type RootStackParamList = {
     intervalRepsCompleted?: number;
     intervalStatus?: 'rx' | 'scaled';
     intervalScalingNotes?: string;
+    /** Finished from the focus view: the summary is drawn as the Phone-Summary board. */
+    focusStyle?: boolean;
   };
   ActivityDetail: { session: IndividualSessionResponse };
   FastingDetail: undefined;
@@ -462,7 +501,8 @@ export type RootStackParamList = {
       }
     | undefined;
   SleepDetail: { entryId: string; day: string };
-  Chat: undefined;
+  /** `coachId` opens a coach's thread (#2013); omitted is the Sparky chat. */
+  Chat: { coachId?: string | null } | undefined;
   ChatSettings: undefined;
   Logs: undefined;
   Sync: undefined;
@@ -499,13 +539,18 @@ export type RootStackParamList = {
   AllergenSettings: undefined;
   DashboardSettings: undefined;
   HealthTrendsSettings: undefined;
+  CoachSettings: undefined;
   WatchSettings: undefined;
+  WatchComplications: undefined;
+  WatchComplicationEdit: { complicationId?: string } | undefined;
   AddMenuSettings: undefined;
   DiarySettings: undefined;
+  OfflineSettings: undefined;
   CustomCategories: undefined;
   CustomCategoryEdit: { categoryId?: string } | undefined;
   WorkoutSettings: undefined;
   WarmupSettings: undefined;
+  TreadmillSettings: undefined;
   HeartRateZonesSettings: undefined;
   ServerSettings: undefined;
   PasskeySettings: undefined;

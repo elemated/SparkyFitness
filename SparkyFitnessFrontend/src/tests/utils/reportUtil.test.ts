@@ -1,12 +1,25 @@
-import { exportFoodDiary } from '@/utils/reportUtil';
-import { DailyFoodEntry } from '@/types/reports';
+import {
+  exportBodyMeasurements,
+  exportExerciseEntries,
+  exportFoodDiary,
+} from '@/utils/reportUtil';
+import { DailyExerciseEntry, DailyFoodEntry } from '@/types/reports';
 import { UserCustomNutrient } from '@/types/customNutrient';
+import type { CheckInMeasurementsResponse } from '@workspace/shared';
 
 // Mock dependencies
 jest.mock('@/i18n', () => ({
   __esModule: true,
   default: {
-    t: (_key: string, defaultValue?: string) => defaultValue || _key,
+    t: (
+      _key: string,
+      defaultValue?: string,
+      options?: Record<string, string>
+    ) =>
+      (defaultValue || _key).replace(
+        /{{(\w+)}}/g,
+        (match, name) => options?.[name] ?? match
+      ),
     use: jest.fn().mockReturnThis(),
     init: jest.fn(),
   },
@@ -206,5 +219,107 @@ describe('exportFoodDiary', () => {
         variant: 'destructive',
       })
     );
+  });
+});
+
+describe('exportBodyMeasurements', () => {
+  it('writes values in the units named by the headers', async () => {
+    let csv = '';
+    jest
+      .spyOn(HTMLAnchorElement.prototype, 'click')
+      .mockImplementation(() => {});
+    jest.spyOn(global, 'Blob').mockImplementation((parts) => {
+      csv = String(parts?.[0]);
+      return {} as Blob;
+    });
+    global.URL.createObjectURL = jest.fn(() => 'blob:test-url');
+    global.URL.revokeObjectURL = jest.fn();
+
+    await exportBodyMeasurements({
+      loggingLevel: 'ERROR',
+      startDate: '2026-11-01',
+      endDate: '2026-11-09',
+      measurementData: [
+        { entry_date: '2026-11-09', weight: 80, neck: 40 },
+      ] as unknown as CheckInMeasurementsResponse[],
+      defaultWeightUnit: 'lbs',
+      defaultMeasurementUnit: 'inches',
+      formatDateInUserTimezone: (date) => String(date),
+      convertWeight: (value) => value * 2,
+      convertMeasurement: (value) => value / 2,
+    });
+
+    expect(csv).toContain('"Weight (lbs)","Neck (inches)"');
+    expect(csv).toContain('"160.0","20.0"');
+  });
+
+  it('writes stones and pounds, and feet and inches, as the table shows them', async () => {
+    let csv = '';
+    jest
+      .spyOn(HTMLAnchorElement.prototype, 'click')
+      .mockImplementation(() => {});
+    jest.spyOn(global, 'Blob').mockImplementation((parts) => {
+      csv = String(parts?.[0]);
+      return {} as Blob;
+    });
+    global.URL.createObjectURL = jest.fn(() => 'blob:test-url');
+    global.URL.revokeObjectURL = jest.fn();
+
+    await exportBodyMeasurements({
+      loggingLevel: 'ERROR',
+      startDate: '2026-11-01',
+      endDate: '2026-11-09',
+      measurementData: [
+        { entry_date: '2026-11-09', weight: 80, neck: 40, height: 178 },
+      ] as unknown as CheckInMeasurementsResponse[],
+      defaultWeightUnit: 'st_lbs',
+      defaultMeasurementUnit: 'ft_in',
+      formatDateInUserTimezone: (date) => String(date),
+      convertWeight: (value) => value,
+      convertMeasurement: (value, _from, to) => (to === 'cm' ? value : NaN),
+    });
+
+    expect(csv).toContain('Neck (cm)');
+    expect(csv).toContain('"12st 8.4lbs","40.0"');
+    expect(csv).toContain(`"5'10.1"""`);
+  });
+});
+
+describe('exportExerciseEntries', () => {
+  it('writes set weights in the user unit and escapes quotes in notes', async () => {
+    let csv = '';
+    jest
+      .spyOn(HTMLAnchorElement.prototype, 'click')
+      .mockImplementation(() => {});
+    jest.spyOn(global, 'Blob').mockImplementation((parts) => {
+      csv = String(parts?.[0]);
+      return {} as Blob;
+    });
+    global.URL.createObjectURL = jest.fn(() => 'blob:test-url');
+    global.URL.revokeObjectURL = jest.fn();
+
+    await exportExerciseEntries({
+      loggingLevel: 'ERROR',
+      energyUnit: 'kcal',
+      exerciseEntries: [
+        {
+          entry_date: '2026-11-02',
+          duration_minutes: 45,
+          calories_burned: 300,
+          notes: 'felt "strong", PR',
+          exercises: { name: 'Bench Press', category: 'strength' },
+          sets: [{ set_number: 1, reps: 5, weight: 100 }],
+        },
+      ] as unknown as DailyExerciseEntry[],
+      startDate: '2026-11-01',
+      endDate: '2026-11-09',
+      formatDateInUserTimezone: (date) => String(date),
+      convertEnergy: (value) => value,
+      defaultWeightUnit: 'lbs',
+      convertWeight: (value) => value * 2,
+    });
+
+    expect(csv).toContain('"Weight (lbs)"');
+    expect(csv).toContain('"200","felt ""strong"", PR"');
   });
 });
