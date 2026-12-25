@@ -3,7 +3,9 @@ import { vi, beforeEach, describe, expect, it } from 'vitest';
 import request from 'supertest';
 import express from 'express';
 import errorHandler from '../middleware/errorHandler.js';
-import coachRoutes from '../routes/v2/coachRoutes.js';
+import coachRoutes, {
+  coachEvaluationLimiter,
+} from '../routes/v2/coachRoutes.js';
 import coachService, {
   CoachAnswerError,
   CoachLimitError,
@@ -34,6 +36,7 @@ vi.mock('../services/coachService.js', () => {
       reactToNudge: vi.fn(),
       answerNudge: vi.fn(),
       getKnowledge: vi.fn(),
+      getOpenQuestions: vi.fn(),
     },
     CoachLimitError: class CoachLimitError extends Error {},
     CoachInvalidError: class CoachInvalidError extends Error {},
@@ -84,6 +87,7 @@ app.use(errorHandler);
 
 beforeEach(() => {
   vi.clearAllMocks();
+  coachEvaluationLimiter.reset();
   actingAs = 'test-user-id';
 });
 
@@ -113,6 +117,7 @@ describe('coach routes', () => {
       ['post', '/api/v2/coaches/preview'],
       ['get', '/api/v2/coaches/knowledge'],
       ['get', '/api/v2/coaches/messages/unread'],
+      ['get', '/api/v2/coaches/questions/open'],
       ['get', '/api/v2/coaches/c1/nudges'],
       ['post', '/api/v2/coaches/nudges/n1/react'],
       ['post', '/api/v2/coaches/nudges/n1/answer'],
@@ -296,6 +301,29 @@ describe('coach routes', () => {
     ).toBe(400);
   });
 
+  it('rate limits coach preview and check-in routes per user', async () => {
+    vi.mocked(coachService.previewBuiltinCoach).mockResolvedValue({
+      would_speak: false,
+    } as never);
+    for (let i = 0; i < 30; i++) {
+      const ok = await request(app).post(
+        '/api/v2/coaches/builtin/consistency/preview'
+      );
+      expect(ok.status).toBe(200);
+    }
+    const limitedPreview = await request(app).post(
+      '/api/v2/coaches/builtin/consistency/preview'
+    );
+    expect(limitedPreview.status).toBe(429);
+    expect(Number(limitedPreview.headers['retry-after'])).toBeGreaterThan(0);
+
+    const limitedCheckin = await request(app).post(
+      '/api/v2/coaches/check-in-now'
+    );
+    expect(limitedCheckin.status).toBe(429);
+    expect(runCheckinNow).not.toHaveBeenCalled();
+  });
+
   it('reacts to a message, and refuses a bad reaction', async () => {
     vi.mocked(coachService.reactToNudge).mockResolvedValue({
       reaction: -1,
@@ -361,6 +389,25 @@ describe('coach routes', () => {
     expect(
       (await request(app).post('/api/v2/coaches/nudges/n1/dismiss')).status
     ).toBe(200);
+  });
+
+  it('lists today’s open questions', async () => {
+    const open = [
+      {
+        nudge_id: 'n1',
+        coach_id: 'c1',
+        coach_name: null,
+        builtin_key: 'consistency',
+        question: 'energy' as const,
+        text: 'How is your energy today?',
+        created_at: '2026-11-25T07:05:00.000Z',
+      },
+    ];
+    vi.mocked(coachService.getOpenQuestions).mockResolvedValue(open);
+    const res = await request(app).get('/api/v2/coaches/questions/open');
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual(open);
+    expect(coachService.getOpenQuestions).toHaveBeenCalledWith('test-user-id');
   });
 
   it('lists a thread’s message states and the unread messages', async () => {

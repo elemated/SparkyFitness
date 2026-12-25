@@ -1,3 +1,5 @@
+import type { RecipeStep } from '@workspace/shared';
+
 /**
  * Shared nutrition shapes for the food domain.
  *
@@ -41,6 +43,7 @@ export interface NutrientFields {
   caffeine_mg?: NutrientValue;
   water_ml?: NutrientValue;
   alcohol_g?: NutrientValue;
+  added_sugars?: NutrientValue;
   glycemic_index?: string | null;
   custom_nutrients?: CustomNutrients | null;
 }
@@ -150,6 +153,12 @@ export interface MealInput {
   images?: string[] | null;
   /** Owner-authored markdown reference note (e.g. a recipe). */
   notes?: string | null;
+  /** Recipe fields, already validated by `mealRecipeFieldsSchema`. */
+  prep_minutes?: number | null;
+  cook_minutes?: number | null;
+  source_url?: string | null;
+  tags?: string[];
+  recipe_steps?: RecipeStep[];
   foods?: MealFoodInput[];
 }
 

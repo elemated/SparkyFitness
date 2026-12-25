@@ -34,6 +34,7 @@
 
       /* --color-accent-primary:    hsl(20, 89%, 48%);    */
       --color-accent-primary: hsl(220, 91%, 64%);
+      --color-accent-fill: hsl(220, 91%, 56%);
       --color-accent-muted: hsl(220, 49%, 55%);
       --color-accent-ink: hsl(221, 83%, 38%);
       --color-accent-text: hsl(220, 88%, 94%);
@@ -137,6 +138,14 @@
 
       --color-date-past: hsl(20, 90%, 50%);
       --color-date-future: hsl(200, 90%, 50%);
+
+      /* Official Nutri-Score palette (Santé publique France charter): the same
+         in every theme, as the strip is a regulated mark. */
+      --color-nutriscore-a: #038141;
+      --color-nutriscore-b: #85bb2f;
+      --color-nutriscore-c: #fecb02;
+      --color-nutriscore-d: #ee8100;
+      --color-nutriscore-e: #e63e11;
     }
 
     @variant dark {
@@ -157,6 +166,7 @@
       --color-icon-decorative: hsl(220, 10%, 50%);
 
       --color-accent-primary: hsl(220, 85%, 60%);
+      --color-accent-fill: hsl(220, 85%, 56%);
       --color-accent-muted: hsl(220, 65%, 66%);
       --color-accent-ink: hsl(220, 85%, 60%);
       --color-accent-text: hsl(221, 100%, 97%);
@@ -256,6 +266,14 @@
 
       --color-date-past: hsl(20, 85%, 60%);
       --color-date-future: hsl(200, 80%, 65%);
+
+      /* Official Nutri-Score palette (Santé publique France charter): the same
+         in every theme, as the strip is a regulated mark. */
+      --color-nutriscore-a: #038141;
+      --color-nutriscore-b: #85bb2f;
+      --color-nutriscore-c: #fecb02;
+      --color-nutriscore-d: #ee8100;
+      --color-nutriscore-e: #e63e11;
     }
 
     @variant amoled {
@@ -276,6 +294,7 @@
       --color-icon-decorative: hsl(220, 10%, 50%);
 
       --color-accent-primary: hsl(220, 85%, 60%);
+      --color-accent-fill: hsl(220, 85%, 56%);
       --color-accent-muted: hsl(220, 65%, 66%);
       --color-accent-ink: hsl(220, 85%, 60%);
       --color-accent-text: hsl(221, 100%, 97%);
@@ -374,6 +393,14 @@
 
       --color-date-past: hsl(20, 85%, 60%);
       --color-date-future: hsl(200, 80%, 65%);
+
+      /* Official Nutri-Score palette (Santé publique France charter): the same
+         in every theme, as the strip is a regulated mark. */
+      --color-nutriscore-a: #038141;
+      --color-nutriscore-b: #85bb2f;
+      --color-nutriscore-c: #fecb02;
+      --color-nutriscore-d: #ee8100;
+      --color-nutriscore-e: #e63e11;
     }
   }
 }

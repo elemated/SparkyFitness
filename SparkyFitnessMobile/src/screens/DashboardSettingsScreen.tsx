@@ -159,6 +159,12 @@ const DashboardSettingsScreen: React.FC<DashboardSettingsScreenProps> = ({
   const setOralCareCardVisible = useAppPreferencesStore(
     (s) => s.setOralCareCardVisible
   );
+  const routinesCardVisible = useAppPreferencesStore(
+    (s) => s.routinesCardVisible
+  );
+  const setRoutinesCardVisible = useAppPreferencesStore(
+    (s) => s.setRoutinesCardVisible
+  );
   const labResultsCardVisible = useAppPreferencesStore(
     (s) => s.labResultsCardVisible
   );
@@ -176,6 +182,12 @@ const DashboardSettingsScreen: React.FC<DashboardSettingsScreenProps> = ({
   );
   const setTrainingLoadCardVisible = useAppPreferencesStore(
     (s) => s.setTrainingLoadCardVisible
+  );
+  const dailyScoresCardVisible = useAppPreferencesStore(
+    (s) => s.dailyScoresCardVisible
+  );
+  const setDailyScoresCardVisible = useAppPreferencesStore(
+    (s) => s.setDailyScoresCardVisible
   );
 
   const dashboardCardOrder = useAppPreferencesStore(
@@ -217,9 +229,11 @@ const DashboardSettingsScreen: React.FC<DashboardSettingsScreenProps> = ({
     healthTrends: healthTrendsCardVisible,
     mindfulness: mindfulnessCardVisible,
     oralCare: oralCareCardVisible,
+    routines: routinesCardVisible,
     labResults: labResultsCardVisible,
     challenges: challengesCardVisible,
     trainingLoad: trainingLoadCardVisible,
+    dailyScores: dailyScoresCardVisible,
   };
 
   const setCardVisibility = useCallback(
@@ -273,6 +287,9 @@ const DashboardSettingsScreen: React.FC<DashboardSettingsScreenProps> = ({
         case 'oralCare':
           setOralCareCardVisible(isVisible);
           break;
+        case 'routines':
+          setRoutinesCardVisible(isVisible);
+          break;
         case 'labResults':
           setLabResultsCardVisible(isVisible);
           break;
@@ -281,6 +298,9 @@ const DashboardSettingsScreen: React.FC<DashboardSettingsScreenProps> = ({
           break;
         case 'trainingLoad':
           setTrainingLoadCardVisible(isVisible);
+          break;
+        case 'dailyScores':
+          setDailyScoresCardVisible(isVisible);
           break;
       }
     },
@@ -301,9 +321,11 @@ const DashboardSettingsScreen: React.FC<DashboardSettingsScreenProps> = ({
       setHealthTrendsCardVisible,
       setMindfulnessCardVisible,
       setOralCareCardVisible,
+      setRoutinesCardVisible,
       setLabResultsCardVisible,
       setChallengesCardVisible,
       setTrainingLoadCardVisible,
+      setDailyScoresCardVisible,
     ]
   );
 

@@ -10,9 +10,11 @@ import {
   ResponsiveContainer,
   BarChart,
   Bar,
+  ReferenceLine,
 } from 'recharts';
 import { Scale, Ruler, Percent, Activity, Flame, Droplet } from 'lucide-react';
 import GlucoseCard from '@/pages/Reports/GlucoseCard';
+import ExpenditureCard from '@/pages/Reports/ExpenditureCard';
 import CustomMeasurementChart from '@/pages/Reports/CustomCategoryReport';
 import { HIDDEN_CUSTOM_METRICS } from '@/constants/reports';
 import {
@@ -22,14 +24,25 @@ import {
 import { useTranslation } from 'react-i18next';
 import ZoomableChart from '@/components/ZoomableChart';
 import { YearBoundaryLines } from '@/components/YearBoundaryLines';
+import { MedicationMarkLines } from '@/components/MedicationMarkLines';
+import type { MedicationMark } from '@/utils/medicationMarks';
 import { usePreferences } from '@/contexts/PreferencesContext';
 import { info, error } from '@/utils/logging';
 import { formatWeight, formatMeasurement } from '@/utils/numberFormatting';
 import {
+  ageFromDateOfBirth,
+  BodyFatAlgorithm,
+  computeDailyWeightTrend,
+  computeDerivedBodyIndices,
+  computeMeasurementTrend,
   computeWeightTrend,
   forecastGoalDate,
   getPrecision,
+  impliedGoalWeight,
   summarizeWeightTrend,
+  WAIST_TO_HEIGHT_REFERENCE,
+  type BodyFatGender,
+  type DerivedBodyIndices,
 } from '@workspace/shared';
 import {
   calculateSmartYAxisDomain,
@@ -41,6 +54,7 @@ import {
   getTimeXAxisProps,
   prepareTimeChartData,
   REPORTS_CHART_SYNC_ID,
+  withReadingTrend,
 } from '@/utils/chartUtils';
 import {
   CheckInMeasurementsResponse,
@@ -59,11 +73,26 @@ import { useIsMounted } from '@/hooks/useIsMounted';
 /** Stable widget keys for the reports-measurements dashboard layout. */
 export const GLUCOSE_WIDGET_KEY = 'glucose';
 export const STEPS_WIDGET_KEY = 'steps';
+export const EXPENDITURE_WIDGET_KEY = 'expenditure';
 export const CUSTOM_CATEGORY_WIDGET_PREFIX = 'custom:';
 export const customCategoryWidgetKey = (id: string | number): string =>
   `${CUSTOM_CATEGORY_WIDGET_PREFIX}${id}`;
 export const isCustomCategoryWidgetKey = (key: string): boolean =>
   key.startsWith(CUSTOM_CATEGORY_WIDGET_PREFIX);
+
+/**
+ * Derived-index chart keys (#4440). They are widgets like the recorded
+ * metrics, so the existing Customize layout shows/hides them; Reports hides
+ * them by default until a person restores them.
+ */
+export const DERIVED_BODY_CHART_WIDGET_KEYS: string[] = [
+  'bmi',
+  'waist_to_height_ratio',
+  'waist_to_hip_ratio',
+  'relative_fat_mass',
+  'body_fat_estimate_percentage',
+];
+
 const METRIC_WIDGET_KEYS = [
   'weight',
   'neck',
@@ -75,6 +104,7 @@ const METRIC_WIDGET_KEYS = [
   'bone_mass_kg',
   'body_water_percentage',
   'bmr',
+  ...DERIVED_BODY_CHART_WIDGET_KEYS,
 ] as const;
 
 /**
@@ -86,16 +116,22 @@ const METRIC_WIDGET_KEYS = [
 export function generateReportsMeasurementsDefaultLayouts(
   widgetKeys: string[]
 ): DashboardLayouts {
+  const isCustomReportKey = (key: string) => key.startsWith('custom-report:');
   const isSpecialKey = (key: string) =>
     key === STEPS_WIDGET_KEY ||
     key === GLUCOSE_WIDGET_KEY ||
-    isCustomCategoryWidgetKey(key);
+    key === EXPENDITURE_WIDGET_KEY ||
+    isCustomCategoryWidgetKey(key) ||
+    isCustomReportKey(key);
 
   const metricKeys = widgetKeys.filter((key) => !isSpecialKey(key));
+  const hasExpenditure = widgetKeys.includes(EXPENDITURE_WIDGET_KEY);
   const hasGlucose = widgetKeys.includes(GLUCOSE_WIDGET_KEY);
   const hasSteps = widgetKeys.includes(STEPS_WIDGET_KEY);
   const customCategoryKeys = widgetKeys.filter(isCustomCategoryWidgetKey);
+  const customReportKeys = widgetKeys.filter(isCustomReportKey);
   const CARD_H = 10;
+  const EXPENDITURE_H = 14;
   const GLUCOSE_H = 12;
   const STEPS_H = 12;
   const CUSTOM_H = 12;
@@ -113,6 +149,20 @@ export function generateReportsMeasurementsDefaultLayouts(
     }));
     const maxY = items.reduce((m, it) => Math.max(m, it.y + it.h), 0);
     let curY = maxY;
+    // Right under the weight card it reads against: expenditure is the same
+    // arithmetic as the weight trend, seen from the other side.
+    if (hasExpenditure) {
+      items.push({
+        i: EXPENDITURE_WIDGET_KEY,
+        x: 0,
+        y: curY,
+        w: cols,
+        h: EXPENDITURE_H,
+        minW: 2,
+        minH: 6,
+      });
+      curY += EXPENDITURE_H;
+    }
     if (hasGlucose) {
       items.push({
         i: GLUCOSE_WIDGET_KEY,
@@ -137,7 +187,7 @@ export function generateReportsMeasurementsDefaultLayouts(
       });
       curY += STEPS_H;
     }
-    for (const key of customCategoryKeys) {
+    for (const key of [...customCategoryKeys, ...customReportKeys]) {
       items.push({
         i: key,
         x: 0,
@@ -160,16 +210,96 @@ export function generateReportsMeasurementsDefaultLayouts(
   } satisfies Record<Breakpoint, WidgetLayout[]>;
 }
 
+/**
+ * Where a measurement's rows carry its trend, in display and stored units. Weight
+ * names its own (`weightTrend`); the others follow the same pattern (`waistTrend`).
+ */
+const trendKeysFor = (metric: {
+  dataKey: string;
+  rawKey: string;
+  trendKey?: string;
+  trendRawKey?: string;
+}) => ({
+  trendKey: metric.trendKey ?? `${metric.dataKey}Trend`,
+  trendRawKey: metric.trendRawKey ?? `${metric.rawKey}Trend`,
+});
+
+/**
+ * Derived indices per entry date for the measurement charts (#4440). Most
+ * check-ins record no height, so each row uses its own height, else the last
+ * one recorded before it, starting from `heightBeforeRangeCm`; rows older than
+ * any recorded height use the first one. A 0 or negative reading counts as not
+ * recorded.
+ */
+export function derivedBodyIndicesByDate(
+  measurementData: readonly CheckInMeasurementsResponse[],
+  options: {
+    gender: BodyFatGender | null;
+    dateOfBirth: string | null;
+    bodyFatAlgorithm: BodyFatAlgorithm;
+    heightBeforeRangeCm: number | null;
+  }
+): Map<string, DerivedBodyIndices> {
+  const numOrNull = (value: unknown): number | null => {
+    const parsed = Number(value);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+  };
+  const oldestFirst = [...measurementData].sort((a, b) =>
+    a.entry_date.localeCompare(b.entry_date)
+  );
+  let heightCm =
+    numOrNull(options.heightBeforeRangeCm) ??
+    numOrNull(oldestFirst.find((d) => numOrNull(d.height) !== null)?.height);
+  const byDate = new Map<string, DerivedBodyIndices>();
+  for (const d of oldestFirst) {
+    heightCm = numOrNull(d.height) ?? heightCm;
+    byDate.set(
+      d.entry_date,
+      computeDerivedBodyIndices({
+        weightKg: numOrNull(d.weight),
+        heightCm,
+        waistCm: numOrNull(d.waist),
+        hipsCm: numOrNull(d.hips),
+        neckCm: numOrNull(d.neck),
+        gender: options.gender,
+        ageYears: ageFromDateOfBirth(options.dateOfBirth, d.entry_date),
+        bodyFatAlgorithm: options.bodyFatAlgorithm,
+      })
+    );
+  }
+  return byDate;
+}
+
+/** A missing index is undefined, so its chart leaves the day out, never a 0. */
+const derivedChartValues = (indices: DerivedBodyIndices | undefined) => ({
+  bmi: indices?.bmi ?? undefined,
+  waist_to_height_ratio: indices?.waistToHeight ?? undefined,
+  waist_to_hip_ratio: indices?.waistToHip ?? undefined,
+  relative_fat_mass: indices?.relativeFatMass ?? undefined,
+  body_fat_estimate_percentage: indices?.bodyFatEstimate ?? undefined,
+});
+
 // Stable fallback so a loading `measurementData` doesn't hand a fresh `[]` to
 // the chart memos each render and cascade re-renders through the widget grid.
 const EMPTY_MEASUREMENTS: CheckInMeasurementsResponse[] = [];
 const EMPTY_CUSTOM_CATEGORIES: CustomCategoriesResponse[] = [];
 const EMPTY_CUSTOM_MEASUREMENTS: CustomMeasurementsResponse[] = [];
+const EMPTY_MEDICATION_MARKS: MedicationMark[] = [];
 
 interface UseMeasurementChartWidgetsArgs {
   measurementData?: CheckInMeasurementsResponse[];
+  /** Days a medication's dose started or changed, drawn on every measurement chart. */
+  medicationMarks?: readonly MedicationMark[];
   /** Profile target weight in kg; enables the projected goal date. */
   targetWeightKg?: number | null;
+  /** Profile body fat goal in percent; draws the Body Fat % goal line. */
+  targetBodyFatPercent?: number | null;
+  /** Sex from the profile, for the sex-specific derived indices (RFM, Navy, waist-to-hip reference). */
+  gender?: BodyFatGender | null;
+  /** Date of birth from the profile, for each row's age at its entry date. */
+  dateOfBirth?: string | null;
+  /** Last height recorded up to the start of the range, for rows without one. */
+  heightBeforeRangeCm?: number | null;
   startDate?: string;
   endDate?: string;
   customCategories?: CustomCategoriesResponse[];
@@ -185,10 +315,15 @@ interface UseMeasurementChartWidgetsArgs {
 export function useMeasurementChartWidgets({
   measurementData = EMPTY_MEASUREMENTS,
   targetWeightKg = null,
+  targetBodyFatPercent = null,
+  gender = null,
+  dateOfBirth = null,
+  heightBeforeRangeCm = null,
   startDate = '',
   endDate = '',
   customCategories = EMPTY_CUSTOM_CATEGORIES,
   customMeasurementsData = EMPTY_CUSTOM_MEASUREMENTS,
+  medicationMarks = EMPTY_MEDICATION_MARKS,
 }: UseMeasurementChartWidgetsArgs): Widget[] {
   const { t } = useTranslation();
   const {
@@ -202,21 +337,58 @@ export function useMeasurementChartWidgets({
     convertEnergy,
     getEnergyUnitString,
     chartScaleMode,
+    weightTrendSmoothing,
+    weightTrendEmaAlpha,
+    bodyFatAlgorithm,
   } = usePreferences();
 
-  // Trend is computed in kg (the stored unit) and converted for display.
+  // Trend is computed in kg (the stored unit) and converted for display, smoothed the
+  // way the person chose in Preferences (a 7-day average unless they picked another).
   const trendPoints = React.useMemo(
     () =>
       computeWeightTrend(
         measurementData.flatMap((d) =>
           d.weight ? [{ date: d.entry_date, weight: Number(d.weight) }] : []
-        )
+        ),
+        { method: weightTrendSmoothing, alpha: weightTrendEmaAlpha }
       ),
-    [measurementData]
+    [measurementData, weightTrendSmoothing, weightTrendEmaAlpha]
   );
   const trendByDate = React.useMemo(
     () => new Map(trendPoints.map((p) => [p.date, p.trend])),
     [trendPoints]
+  );
+  // The expenditure chart has a point for days without a weigh-in, so its weight line
+  // needs the trend on every day between the first and last weigh-in, not only the
+  // logged ones.
+  const dailyTrendByDate = React.useMemo(
+    () =>
+      new Map(
+        computeDailyWeightTrend(
+          measurementData.flatMap((d) =>
+            d.weight ? [{ date: d.entry_date, weight: Number(d.weight) }] : []
+          ),
+          { method: weightTrendSmoothing, alpha: weightTrendEmaAlpha }
+        ).map((p) => [p.date, p.trend])
+      ),
+    [measurementData, weightTrendSmoothing, weightTrendEmaAlpha]
+  );
+
+  // Body fat goes through the same smoothing and goal forecast as weight.
+  const bodyFatTrendPoints = React.useMemo(
+    () =>
+      computeMeasurementTrend(
+        measurementData.flatMap((d) =>
+          d.body_fat_percentage
+            ? [{ date: d.entry_date, value: Number(d.body_fat_percentage) }]
+            : []
+        )
+      ),
+    [measurementData]
+  );
+  const bodyFatTrendByDate = React.useMemo(
+    () => new Map(bodyFatTrendPoints.map((p) => [p.date, p.trend])),
+    [bodyFatTrendPoints]
   );
 
   const displayWeightUnit = weightUnit === 'st_lbs' ? 'lbs' : weightUnit;
@@ -235,7 +407,31 @@ export function useMeasurementChartWidgets({
     };
   }, [trendPoints, targetWeightKg]);
 
+  // Implied goal weight stays in kg for `formatWeight`, like the weight summary.
+  const bodyFatTrendSummary = React.useMemo(() => {
+    const summary = summarizeWeightTrend(bodyFatTrendPoints);
+    if (!summary) return null;
+    const forecast = forecastGoalDate(bodyFatTrendPoints, targetBodyFatPercent);
+    const latestWeightTrend = trendPoints[trendPoints.length - 1]?.trend;
+    return {
+      currentTrend: summary.currentTrend,
+      weeklyRate: summary.weeklyRate,
+      forecastDate: forecast?.date ?? null,
+      impliedWeightKg: impliedGoalWeight(
+        latestWeightTrend,
+        summary.currentTrend,
+        targetBodyFatPercent
+      ),
+    };
+  }, [bodyFatTrendPoints, trendPoints, targetBodyFatPercent]);
+
   const chartData = React.useMemo(() => {
+    const derivedByDate = derivedBodyIndicesByDate(measurementData, {
+      gender,
+      dateOfBirth,
+      bodyFatAlgorithm,
+      heightBeforeRangeCm,
+    });
     const rows = measurementData.map((d) => ({
       ...d,
       date: d.entry_date,
@@ -285,6 +481,10 @@ export function useMeasurementChartWidgets({
         : 0,
       rawBodyFat: d.body_fat_percentage,
       body_fat_percentage: d.body_fat_percentage || 0,
+      rawBodyFatTrend: bodyFatTrendByDate.get(d.entry_date),
+      bodyFatTrend: bodyFatTrendByDate.get(d.entry_date) ?? 0,
+      // Repeated on each row so the y axis domain takes the goal line in.
+      bodyFatGoal: targetBodyFatPercent ?? undefined,
       rawMuscleMass: d.muscle_mass_kg,
       muscle_mass_kg: d.muscle_mass_kg
         ? convertWeight(
@@ -307,11 +507,14 @@ export function useMeasurementChartWidgets({
       bmr: d.bmr
         ? Math.round(convertEnergy(Number(d.bmr), 'kcal', energyUnit))
         : 0,
+      ...derivedChartValues(derivedByDate.get(d.entry_date)),
     }));
     return prepareTimeChartData(rows, chartScaleMode);
   }, [
     measurementData,
     trendByDate,
+    bodyFatTrendByDate,
+    targetBodyFatPercent,
     displayWeightUnit,
     weightUnit,
     measurementUnit,
@@ -320,6 +523,10 @@ export function useMeasurementChartWidgets({
     convertMeasurement,
     convertEnergy,
     chartScaleMode,
+    gender,
+    dateOfBirth,
+    bodyFatAlgorithm,
+    heightBeforeRangeCm,
   ]);
 
   const syncMethod = React.useMemo(() => createTimeSyncMethod(), []);
@@ -349,7 +556,7 @@ export function useMeasurementChartWidgets({
   );
 
   const getYAxisDomain = React.useCallback(
-    (data: unknown[], dataKey: string) => {
+    (data: unknown[], dataKey: string, additionalKeys?: string[]) => {
       const config = getChartConfig(dataKey);
       return calculateSmartYAxisDomain(
         data as unknown as ChartDataPoint[],
@@ -358,6 +565,7 @@ export function useMeasurementChartWidgets({
           marginPercent: config.marginPercent,
           minRangeThreshold: config.minRangeThreshold,
           useZeroBaseline: config.useZeroBaseline,
+          additionalKeys,
         }
       );
     },
@@ -365,6 +573,12 @@ export function useMeasurementChartWidgets({
   );
 
   const isMounted = useIsMounted();
+
+  // From the shared calculation, so a minor gets no adult reference here either.
+  const waistToHipReference = computeDerivedBodyIndices({
+    gender,
+    ageYears: ageFromDateOfBirth(dateOfBirth, endDate),
+  }).waistToHipThreshold;
 
   const metrics = React.useMemo(
     () => [
@@ -450,6 +664,9 @@ export function useMeasurementChartWidgets({
         stroke: '#1abc9c',
         icon: Percent,
         showHeaderIcon: false,
+        trendKey: 'bodyFatTrend',
+        trendRawKey: 'rawBodyFatTrend',
+        goalKey: 'bodyFatGoal',
         formatValue: (val: number) => `${val.toFixed(1)}%`,
         axisTickFormat: (value: number) => value.toFixed(1),
       },
@@ -511,11 +728,119 @@ export function useMeasurementChartWidgets({
         icon: Flame,
         showHeaderIcon: false,
         formatValue: (val: number) =>
-          `${val} ${getEnergyUnitString(energyUnit)}`,
+          `${Math.round(convertEnergy(val, 'kcal', energyUnit))} ${getEnergyUnitString(energyUnit)}`,
         axisTickFormat: (value: number) => value.toFixed(0),
       },
+      {
+        key: 'bmi',
+        titleKey: 'reports.bmi',
+        defaultTitle: 'BMI',
+        dataKey: 'bmi',
+        rawKey: 'bmi',
+        unit: 'kg/m²',
+        stroke: '#c0392b',
+        icon: Activity,
+        showHeaderIcon: false,
+        formatValue: (val: number) => val.toFixed(1),
+        axisTickFormat: (value: number) => value.toFixed(1),
+      },
+      {
+        key: 'waist_to_height_ratio',
+        titleKey: 'reports.waistToHeightRatio',
+        defaultTitle: 'Waist-to-height ratio',
+        dataKey: 'waist_to_height_ratio',
+        rawKey: 'waist_to_height_ratio',
+        unit: '',
+        stroke: '#16a085',
+        icon: Ruler,
+        showHeaderIcon: false,
+        referenceY: WAIST_TO_HEIGHT_REFERENCE,
+        formatValue: (val: number) => val.toFixed(2),
+        axisTickFormat: (value: number) => value.toFixed(2),
+      },
+      {
+        key: 'waist_to_hip_ratio',
+        titleKey: 'reports.waistToHipRatio',
+        defaultTitle: 'Waist-to-hip ratio',
+        dataKey: 'waist_to_hip_ratio',
+        rawKey: 'waist_to_hip_ratio',
+        unit: '',
+        stroke: '#d35400',
+        icon: Ruler,
+        showHeaderIcon: false,
+        referenceY: waistToHipReference,
+        formatValue: (val: number) => val.toFixed(2),
+        axisTickFormat: (value: number) => value.toFixed(2),
+      },
+      {
+        key: 'relative_fat_mass',
+        titleKey: 'reports.relativeFatMass',
+        defaultTitle: 'Relative Fat Mass (estimate)',
+        dataKey: 'relative_fat_mass',
+        rawKey: 'relative_fat_mass',
+        unit: '%',
+        stroke: '#27ae60',
+        icon: Percent,
+        showHeaderIcon: false,
+        formatValue: (val: number) => `${val.toFixed(1)}%`,
+        axisTickFormat: (value: number) => value.toFixed(1),
+      },
+      {
+        key: 'body_fat_estimate_percentage',
+        ...(bodyFatAlgorithm === BodyFatAlgorithm.BMI
+          ? {
+              titleKey: 'checkIn.derivedIndices.bodyFatBmiEstimate',
+              defaultTitle: 'Body Fat % (BMI estimate)',
+            }
+          : {
+              titleKey: 'checkIn.derivedIndices.navyBodyFat',
+              defaultTitle: 'Body Fat % (Navy estimate)',
+            }),
+        dataKey: 'body_fat_estimate_percentage',
+        rawKey: 'body_fat_estimate_percentage',
+        unit: '',
+        stroke: '#2980b9',
+        icon: Percent,
+        showHeaderIcon: false,
+        formatValue: (val: number) => `${val.toFixed(1)}%`,
+        axisTickFormat: (value: number) => value.toFixed(1),
+      },
     ],
-    [weightUnit, measurementUnit, energyUnit, getEnergyUnitString]
+    [
+      weightUnit,
+      measurementUnit,
+      energyUnit,
+      convertEnergy,
+      getEnergyUnitString,
+      waistToHipReference,
+      bodyFatAlgorithm,
+    ]
+  );
+
+  // Each chart's own rows: only days with that measurement, so its line joins
+  // across the days without one. Weight has its own smoothed trend; every other
+  // measurement gets a reading trend (in display and stored units, for the tooltip).
+  const seriesByMetric = React.useMemo(
+    () =>
+      new Map(
+        metrics.map((metric) => {
+          const rows = chartData.filter(
+            (d) => d[metric.dataKey as keyof typeof d]
+          );
+          const { trendKey, trendRawKey } = trendKeysFor(metric);
+          return [
+            metric.key,
+            metric.trendKey
+              ? rows
+              : withReadingTrend(
+                  withReadingTrend(rows, metric.dataKey, trendKey),
+                  metric.rawKey,
+                  trendRawKey
+                ),
+          ];
+        })
+      ),
+    [chartData, metrics]
   );
 
   return React.useMemo<Widget[]>(() => {
@@ -555,13 +880,16 @@ export function useMeasurementChartWidgets({
       ];
     }
 
+    const series = (metric: (typeof metrics)[number]) =>
+      seriesByMetric.get(metric.key) ?? [];
+
     const metricWidgets: Widget[] = metrics.map((metric) => ({
       key: metric.key,
       title: t(metric.titleKey, metric.defaultTitle),
       icon: metric.icon,
       render: () => (
         <ZoomableChart
-          title={`${t(metric.titleKey, metric.defaultTitle)} (${metric.unit})`}
+          title={`${t(metric.titleKey, metric.defaultTitle)}${metric.unit ? ` (${metric.unit})` : ''}`}
         >
           {(isMaximized, zoomLevel) => (
             <Card className={isMaximized ? 'h-full flex flex-col' : ''}>
@@ -570,9 +898,75 @@ export function useMeasurementChartWidgets({
                   {metric.showHeaderIcon && (
                     <metric.icon className="w-4 h-4 mr-2" />
                   )}
-                  {t(metric.titleKey, metric.defaultTitle)} ({metric.unit})
+                  {t(metric.titleKey, metric.defaultTitle)}
+                  {metric.unit ? ` (${metric.unit})` : ''}
                 </CardTitle>
-                {metric.trendKey && weightTrendSummary && (
+                {metric.key === 'body_fat_percentage' &&
+                  bodyFatTrendSummary && (
+                    <div
+                      className="text-xs text-muted-foreground space-y-0.5"
+                      data-testid="body-fat-trend-summary"
+                    >
+                      <p>
+                        {(() => {
+                          const value = `${bodyFatTrendSummary.currentTrend.toFixed(1)}%`;
+                          const rate =
+                            bodyFatTrendSummary.weeklyRate !== null
+                              ? `${bodyFatTrendSummary.weeklyRate > 0 ? '+' : ''}${bodyFatTrendSummary.weeklyRate.toFixed(1)}%`
+                              : null;
+                          const date = bodyFatTrendSummary.forecastDate
+                            ? formatDateInUserTimezone(
+                                bodyFatTrendSummary.forecastDate,
+                                'PP'
+                              )
+                            : null;
+                          if (rate && date)
+                            return t(
+                              'reports.bodyFatTrendRateAndForecast',
+                              'Trend {{value}} · {{rate}} per week · Goal projected {{date}}',
+                              { value, rate, date }
+                            );
+                          if (rate)
+                            return t(
+                              'reports.bodyFatTrendWithRate',
+                              'Trend {{value}} · {{rate}} per week',
+                              { value, rate }
+                            );
+                          if (date)
+                            return t(
+                              'reports.bodyFatTrendWithForecast',
+                              'Trend {{value}} · Goal projected {{date}}',
+                              { value, date }
+                            );
+                          return t(
+                            'reports.bodyFatTrendSummary',
+                            'Trend {{value}}',
+                            { value }
+                          );
+                        })()}
+                      </p>
+                      {targetBodyFatPercent != null && (
+                        <p data-testid="body-fat-goal-line">
+                          {bodyFatTrendSummary.impliedWeightKg !== null
+                            ? t(
+                                'reports.bodyFatGoalWithImpliedWeight',
+                                'Goal {{goal}} · about {{weight}} at your current lean mass (estimate)',
+                                {
+                                  goal: `${targetBodyFatPercent.toFixed(1)}%`,
+                                  weight: formatWeight(
+                                    bodyFatTrendSummary.impliedWeightKg,
+                                    weightUnit
+                                  ),
+                                }
+                              )
+                            : t('reports.bodyFatGoal', 'Goal {{goal}}', {
+                                goal: `${targetBodyFatPercent.toFixed(1)}%`,
+                              })}
+                        </p>
+                      )}
+                    </div>
+                  )}
+                {metric.key === 'weight' && weightTrendSummary && (
                   <p
                     className="text-xs text-muted-foreground"
                     data-testid="weight-trend-summary"
@@ -642,15 +1036,16 @@ export function useMeasurementChartWidgets({
                     <LineChart
                       syncId={REPORTS_CHART_SYNC_ID}
                       syncMethod={syncMethod}
-                      data={chartData.filter(
-                        (d) => d[metric.dataKey as keyof typeof d]
-                      )}
+                      data={series(metric)}
                     >
                       <CartesianGrid strokeDasharray="3 3" />
                       <YearBoundaryLines
-                        points={chartData.filter(
-                          (d) => d[metric.dataKey as keyof typeof d]
-                        )}
+                        points={series(metric)}
+                        mode={chartScaleMode}
+                      />
+                      <MedicationMarkLines
+                        points={series(metric)}
+                        marks={medicationMarks}
                         mode={chartScaleMode}
                       />
                       <XAxis
@@ -669,10 +1064,11 @@ export function useMeasurementChartWidgets({
                         fontSize={10}
                         domain={
                           getYAxisDomain(
-                            chartData.filter(
-                              (d) => d[metric.dataKey as keyof typeof d]
-                            ),
-                            metric.dataKey
+                            series(metric),
+                            metric.dataKey,
+                            'goalKey' in metric && metric.goalKey
+                              ? [metric.goalKey]
+                              : undefined
                           ) || undefined
                         }
                         tickFormatter={metric.axisTickFormat}
@@ -684,9 +1080,10 @@ export function useMeasurementChartWidgets({
                           name: unknown,
                           props: { payload?: Record<string, number> }
                         ) => {
-                          const isTrend = name === metric.trendKey;
+                          const isTrend =
+                            name === trendKeysFor(metric).trendKey;
                           const rawKey = isTrend
-                            ? metric.trendRawKey!
+                            ? trendKeysFor(metric).trendRawKey
                             : metric.rawKey;
                           return [
                             props.payload && props.payload[rawKey] !== undefined
@@ -711,10 +1108,42 @@ export function useMeasurementChartWidgets({
                         dot={false}
                         isAnimationActive={false}
                       />
-                      {metric.trendKey && (
+                      {'goalKey' in metric &&
+                        metric.goalKey &&
+                        targetBodyFatPercent != null && (
+                          <ReferenceLine
+                            y={targetBodyFatPercent}
+                            stroke="hsl(var(--muted-foreground))"
+                            strokeDasharray="6 4"
+                            ifOverflow="extendDomain"
+                            label={{
+                              value: t('reports.goalLine', 'Goal'),
+                              position: 'insideTopRight',
+                              fontSize: 10,
+                              fill: 'hsl(var(--muted-foreground))',
+                            }}
+                          />
+                        )}
+                      {'referenceY' in metric && metric.referenceY != null && (
+                        <ReferenceLine
+                          y={metric.referenceY}
+                          stroke="hsl(var(--muted-foreground))"
+                          strokeDasharray="6 4"
+                          ifOverflow="extendDomain"
+                          label={{
+                            value: t('reports.referenceLine', 'Reference'),
+                            position: 'insideTopRight',
+                            fontSize: 10,
+                            fill: 'hsl(var(--muted-foreground))',
+                          }}
+                        />
+                      )}
+                      {series(metric).some(
+                        (d) => trendKeysFor(metric).trendKey in d
+                      ) && (
                         <Line
                           type="monotone"
-                          dataKey={metric.trendKey}
+                          dataKey={trendKeysFor(metric).trendKey}
                           stroke="hsl(var(--foreground))"
                           strokeWidth={2}
                           strokeDasharray="5 3"
@@ -737,6 +1166,19 @@ export function useMeasurementChartWidgets({
       title: t('reports.glucose.title', 'Blood glucose'),
       icon: Activity,
       render: () => <GlucoseCard startDate={startDate} endDate={endDate} />,
+    };
+
+    const expenditureWidget: Widget = {
+      key: EXPENDITURE_WIDGET_KEY,
+      title: t('reports.expenditure.title', 'Expenditure'),
+      icon: Flame,
+      render: () => (
+        <ExpenditureCard
+          startDate={startDate}
+          endDate={endDate}
+          weightTrendKgByDate={dailyTrendByDate}
+        />
+      ),
     };
 
     const stepsWidget: Widget = {
@@ -856,17 +1298,31 @@ export function useMeasurementChartWidgets({
           title,
           icon: Activity,
           render: () => (
-            <CustomMeasurementChart category={category} data={categoryData} />
+            <CustomMeasurementChart
+              category={category}
+              data={categoryData}
+              medicationMarks={medicationMarks}
+            />
           ),
         };
       });
 
-    return [...metricWidgets, glucoseWidget, stepsWidget, ...customWidgets];
+    return [
+      ...metricWidgets,
+      expenditureWidget,
+      glucoseWidget,
+      stepsWidget,
+      ...customWidgets,
+    ];
   }, [
     isMounted,
+    dailyTrendByDate,
     metrics,
     chartData,
+    seriesByMetric,
     weightTrendSummary,
+    bodyFatTrendSummary,
+    targetBodyFatPercent,
     weightUnit,
     t,
     formatDateForChart,
@@ -879,5 +1335,6 @@ export function useMeasurementChartWidgets({
     customCategories,
     customMeasurementsData,
     measurementUnit,
+    medicationMarks,
   ]);
 }

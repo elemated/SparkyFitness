@@ -3,11 +3,15 @@ import externalProviderService from './externalProviderService.js';
 import preferenceService from './preferenceService.js';
 import {
   mapFatSecretFood,
-  foodNutrientCache,
   getFatSecretAccessToken,
 } from '../integrations/fatsecret/fatsecretService.js';
-import { isPublicFoodProvider, type FoodProviderType } from '@workspace/shared';
+import {
+  isPublicFoodProvider,
+  normalizeSearchText,
+  type FoodProviderType,
+} from '@workspace/shared';
 import { getFatSecretNutrients } from './foodIntegrationService.js';
+import { enrichRows } from '../integrations/foodProviders/enrichRows.js';
 import {
   rankProviderMatches,
   PARTIAL_SERVING_DATA,
@@ -84,6 +88,21 @@ export async function resolveProviderCredentials(
   providerId: string | undefined,
   providerType: ProviderType
 ): Promise<ProviderCredentials> {
+  if (providerType === 'custom') {
+    // The custom source is one global admin-owned provider. An explicit
+    // providerId must identify that active row; it can never select a
+    // personal or deactivated custom row.
+    const globalProvider =
+      await externalProviderService.assertActiveGlobalCustomProvider();
+    if (!providerId) return {};
+    if (!globalProvider || globalProvider.id !== providerId) {
+      throw Object.assign(new Error('Provider not found or is inactive'), {
+        status: 400,
+      });
+    }
+    return {};
+  }
+
   if (isPublicFoodProvider(providerType) && !providerId) {
     return {};
   }
@@ -163,8 +182,6 @@ export const EMPTY_PAGINATION = (
   hasMore: false,
 });
 
-const ENRICH_SYNC_COUNT = 5;
-
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type FatSecretSearchItem = Record<string, any>;
 
@@ -188,22 +205,18 @@ function applyDetailToItem(
   return item;
 }
 
-// Top ENRICH_SYNC_COUNT results are enriched with a real food.get.v4 call (parallel, all fire
-// at once) so their search-card calories match the edit form. Lower-ranked results fall back
-// to the in-memory cache if warm, otherwise stay as search-mapped. Failed detail fetches
-// log a warning and leave the item unchanged.
+// Every result is enriched with a real food.get.v4 call (a few at a time, cached
+// for 24 hours) so its search card shows the same servings and calories as the
+// edit form. A result whose call fails stays as search-mapped.
 export async function enrichFatSecretResults(
   items: FatSecretSearchItem[],
   appId: string | undefined,
   appKey: string | undefined
 ): Promise<FatSecretSearchItem[]> {
-  const top = items.slice(0, ENRICH_SYNC_COUNT);
-  const rest = items.slice(ENRICH_SYNC_COUNT);
-
   // Prefetch the access token once before firing parallel detail requests, so the
   // concurrent calls below hit the warm token cache instead of racing to fetch
   // their own token when the cache is cold or about to expire.
-  if (top.some((item) => item?.provider_external_id)) {
+  if (items.some((item) => item?.provider_external_id)) {
     try {
       await getFatSecretAccessToken(appId, appKey);
     } catch (err) {
@@ -211,51 +224,32 @@ export async function enrichFatSecretResults(
     }
   }
 
-  const enrichedTop = await Promise.all(
-    top.map(async (item) => {
+  const enriched = await enrichRows(
+    items,
+    async (item) => {
       if (!item?.provider_external_id) return item;
-      try {
-        const detail = await getFatSecretNutrients(
-          item.provider_external_id,
-          appId,
-          appKey
-        );
-        return applyDetailToItem(item, detail);
-      } catch (err) {
+      const detail = await getFatSecretNutrients(
+        item.provider_external_id,
+        appId,
+        appKey
+      );
+      return applyDetailToItem(item, detail);
+    },
+    (item, err) => {
+      if (err) {
         log(
           'warn',
           `FatSecret detail enrichment failed for ${item.provider_external_id}:`,
           err
         );
-        return item;
       }
-    })
-  );
-
-  const enrichedRest = rest.map((item) => {
-    if (!item?.provider_external_id) return item;
-    const cached = foodNutrientCache.get(item.provider_external_id);
-    if (
-      !cached ||
-      typeof cached.expiry !== 'number' ||
-      Date.now() >= cached.expiry
-    )
-      return item;
-    try {
-      return applyDetailToItem(item, cached.data);
-    } catch (err) {
-      log(
-        'warn',
-        `FatSecret cache enrichment failed for ${item.provider_external_id}:`,
-        err
-      );
       return item;
     }
-  });
+  );
 
   // An item left as search-mapped carries the summary serving, not the
   // detail record's default that a save will use.
-  return [...enrichedTop, ...enrichedRest].map((item, index) =>
+  return enriched.map((item, index) =>
     item === items[index] && item?.provider_external_id
       ? { ...item, [PARTIAL_SERVING_DATA]: true }
       : item
@@ -307,7 +301,15 @@ export async function searchProviderFoods(
     signal: opts.signal,
   };
 
-  const result = await adapter.search(ctx, query, page, pageSize);
+  let result = await adapter.search(ctx, query, page, pageSize);
+  const stripped = normalizeSearchText(query);
+  if (
+    (!result.foods || result.foods.length === 0) &&
+    stripped &&
+    stripped !== query.trim()
+  ) {
+    result = await adapter.search(ctx, stripped, page, pageSize);
+  }
   const ranked = rankProviderMatches(result.foods as ProviderFoodItem[], query);
 
   return { foods: ranked, pagination: result.pagination };

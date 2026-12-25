@@ -20,9 +20,11 @@ export const FOOD_PROVIDER_TYPES = [
   'swissfood',
   'canadian-nutrient-file',
   'livsmedelsverket',
+  'bls',
   'cooktool',
   'nutrientgraph',
   'food-info',
+  'custom',
 ] as const;
 
 export type FoodProviderType = (typeof FOOD_PROVIDER_TYPES)[number];
@@ -39,6 +41,8 @@ export interface FoodProviderMetadata {
   needsDetailFetch: boolean;
   supportsBarcode: boolean;
   supportsBulkImport: boolean;
+  supportsRecipeImport?: boolean;
+  supportsRecipeNutritionSync?: boolean;
   pageSizeFromDisplayLimit?: boolean;
   allowsEmptyQuery?: boolean;
   portalUrl?: string;
@@ -116,6 +120,8 @@ export const FOOD_PROVIDER_REGISTRY: Record<
     needsDetailFetch: false,
     supportsBarcode: false,
     supportsBulkImport: false,
+    supportsRecipeImport: true,
+    supportsRecipeNutritionSync: true,
     allowsEmptyQuery: true,
   },
   tandoor: {
@@ -127,6 +133,9 @@ export const FOOD_PROVIDER_REGISTRY: Record<
     needsDetailFetch: false,
     supportsBarcode: false,
     supportsBulkImport: false,
+    supportsRecipeImport: true,
+    supportsRecipeNutritionSync: false,
+    allowsEmptyQuery: true,
   },
   yazio: {
     id: 'yazio',
@@ -149,6 +158,9 @@ export const FOOD_PROVIDER_REGISTRY: Record<
     needsDetailFetch: false,
     supportsBarcode: false,
     supportsBulkImport: false,
+    supportsRecipeImport: true,
+    supportsRecipeNutritionSync: false,
+    allowsEmptyQuery: true,
   },
   swissfood: {
     id: 'swissfood',
@@ -206,6 +218,26 @@ export const FOOD_PROVIDER_REGISTRY: Record<
     licenseUrl: 'https://creativecommons.org/licenses/by/4.0/',
     attributionText: 'Swedish Food Agency (Livsmedelsverket)',
   },
+  // Instance-wide mass-imported catalog (system.food_catalog_*, #3478): an
+  // admin imports a BLS release into the catalog tables and search/details
+  // are served from there, not from blsdb.de at request time.
+  bls: {
+    id: 'bls',
+    displayName: 'German Nutrient Database (BLS)',
+    shortName: 'German Nutrient Database (BLS)',
+    credentials: 'none',
+    isPublic: true,
+    needsDetailFetch: true,
+    supportsBarcode: false,
+    supportsBulkImport: true,
+    portalUrl: 'https://blsdb.de',
+    supportedLanguages: ['de', 'en'],
+    defaultLanguage: 'de',
+    licenseName: 'CC BY 4.0',
+    licenseUrl: 'https://creativecommons.org/licenses/by/4.0/',
+    attributionText:
+      'Max Rubner-Institut: Bundeslebensmittelschlüssel (BLS) — Deutsche Nährstoffdatenbank. Karlsruhe. Licensed under CC BY 4.0; the imported release version is shown with the catalog status.',
+  },
   cooktool: {
     id: 'cooktool',
     displayName: 'CookTool',
@@ -245,6 +277,18 @@ export const FOOD_PROVIDER_REGISTRY: Record<
     apiKeyUrl: 'https://food-info.org/developer',
     termsUrl: 'https://food-info.org/terms',
     portalUrl: 'https://food-info.org/developer',
+  },
+  // Instance-wide HTTP/JSON source configured by an admin (#2455). Credentials
+  // live in the admin config, not on each user's provider row.
+  custom: {
+    id: 'custom',
+    displayName: 'Custom Food Source',
+    shortName: 'Custom',
+    isPublic: false,
+    credentials: 'custom',
+    needsDetailFetch: false,
+    supportsBarcode: false,
+    supportsBulkImport: false,
   },
 };
 

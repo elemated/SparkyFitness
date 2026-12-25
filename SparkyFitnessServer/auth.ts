@@ -7,13 +7,19 @@ import { retryPoolConnects } from './db/connectRetry.js';
 import { applicationName } from './db/applicationName.js';
 import { isPoolBusy, trackPoolProgress } from './db/poolBusy.js';
 import bcrypt from 'bcryptjs';
-import { syncUserGroups } from './utils/oidcGroupSync.js';
+import {
+  syncUserGroups,
+  type ProviderAdminCheck,
+} from './utils/oidcGroupSync.js';
 import userRepository from './models/userRepository.js';
 import { resolveTwoFactorDisableUserUpdate } from './utils/twoFactorState.js';
+import { putNewSessionTokenInTotpAnswer } from './utils/totpSetupSessionToken.js';
 import {
+  isSmtpConfigured,
   sendPasswordResetEmail,
   sendMagicLinkEmail,
   sendEmailMfaCode,
+  sendVerificationEmail,
 } from './services/emailService.js';
 import { resolveEmailLanguage } from './services/emailTranslations.js';
 import { createDefaultNutrientPreferencesForUser } from './services/nutrientDisplayPreferenceService.js';
@@ -228,8 +234,8 @@ async function syncTrustedProviders() {
     return dynamicTrustedProviders;
   }
 }
-// Initial sync on startup - deferred to SparkyFitnessServer.js after migrations
-// syncTrustedProviders().catch(err => console.error('[AUTH] Startup sync failed:', err));
+// startServer.ts syncs trusted providers after migrations and the OIDC upsert.
+
 /**
  * Window and attempt cap for the credential-checking auth endpoints.
  *
@@ -374,8 +380,20 @@ const mcpOAuthPlugins = installMcpOAuthPlugins
 const auth = betterAuth({
   database: authPool,
   // The JWT plugin's generic /token endpoint overlaps the OAuth provider's
-  // standards-compliant /oauth2/token endpoint and must not be exposed.
-  disabledPaths: ['/token'],
+  // standards-compliant /oauth2/token endpoint, and the SSO registration and
+  // management paths are unused because providers are managed through
+  // /api/admin/oidc-settings.
+  disabledPaths: [
+    '/token',
+    '/sso/callback',
+    '/sso/register',
+    '/sso/update-provider',
+    '/sso/delete-provider',
+    '/sso/get-provider',
+    '/sso/providers',
+    '/sso/request-domain-verification',
+    '/sso/verify-domain',
+  ],
   // @ts-expect-error
   secret: Buffer.from(process.env.BETTER_AUTH_SECRET, 'base64'),
   secrets: [
@@ -443,8 +461,10 @@ const auth = betterAuth({
     // /api/auth/sign-in/email and /sign-up/email with the identical response
     // Better Auth would have sent, so nothing outside can tell the difference.
     enabled: isDemoMode() || !isEmailLoginDisabled(),
-    requireEmailVerification: false,
+    requireEmailVerification: isSmtpConfigured(),
     minPasswordLength: 8,
+    // A reset signs the account out everywhere else; API keys are separate.
+    revokeSessionsOnPasswordReset: true,
     sendResetPassword: async ({ user, url }) => {
       await sendPasswordResetEmail(
         user.email,
@@ -457,6 +477,9 @@ const auth = betterAuth({
       hash: (password) => bcrypt.hash(password, 10),
       verify: ({ password, hash }) => bcrypt.compare(password, hash),
     },
+  },
+  hooks: {
+    after: putNewSessionTokenInTotpAnswer,
   },
   // Session configuration
   session: {
@@ -580,30 +603,23 @@ const auth = betterAuth({
       },
     },
   },
+  emailVerification: {
+    sendOnSignUp: isSmtpConfigured(),
+    sendOnSignIn: isSmtpConfigured(),
+    autoSignInAfterVerification: true,
+    expiresIn: 900, // 15 minutes, matching magicLink.expiresIn
+    sendVerificationEmail: async ({ user, url }) => {
+      const lang = await resolveEmailLanguage({
+        userId: user.id,
+        email: user.email,
+      });
+      await sendVerificationEmail(user.email, url, lang);
+    },
+  },
   account: {
     accountLinking: {
       enabled: true,
-      // Better Auth 1.7 refuses to link an SSO identity to an existing user
-      // unless that user's email is already verified locally (it guards against
-      // an attacker pre-registering an unverified account at a victim's address
-      // and capturing their first SSO sign-in).
-      //
-      // SparkyFitness has no email-verification flow to satisfy that gate:
-      // `requireEmailVerification` is false, no verification email is ever sent,
-      // and there is no verify route -- so nothing sets email_verified except
-      // an incidental magic-link sign-in, which itself needs SMTP that many
-      // self-hosted instances never configure. Leaving the gate on therefore
-      // breaks SSO permanently for every existing account rather than prompting
-      // anyone to verify anything.
-      //
-      // The residual risk needs signup to be open on this instance AND the
-      // attacker to register the victim's address before the victim's first SSO
-      // login; SPARKY_FITNESS_DISABLE_SIGNUP closes that off entirely.
-      //
-      // NOTE: deprecated upstream -- the gate becomes unconditional in the next
-      // minor, so real email verification (or auto-verifying on a trusted IdP
-      // assertion) has to land before that upgrade.
-      requireLocalEmailVerified: false,
+      requireLocalEmailVerified: isSmtpConfigured(),
       // Use a getter to ensure Better Auth always checks the current state of our dynamic list
       get trustedProviders() {
         log(
@@ -779,6 +795,9 @@ const auth = betterAuth({
                     'New account registration is disabled for this login provider.',
                 });
               }
+              if (provider && provider.trust_email_verified === true) {
+                user = { ...user, emailVerified: true };
+              }
             } catch (error) {
               // Re-throw APIErrors, log others
               if (error instanceof APIError) throw error;
@@ -898,23 +917,38 @@ const auth = betterAuth({
               }
               query += ')';
               const { rows: accounts } = await client.query(query, queryParams);
+              // Each provider's admin group is checked against that provider's
+              // own linked account (its provider_id as stored on the account,
+              // which may differ from the provider row's by the oidc- prefix).
+              const checks: ProviderAdminCheck[] = [];
               for (const acc of accounts) {
-                const providerId = acc.provider_id;
+                const accountProviderId = acc.provider_id;
                 const provider =
-                  await oidcProviderRepository.getOidcProviderById(providerId);
-                if (provider && provider.admin_group) {
+                  await oidcProviderRepository.getOidcProviderById(
+                    accountProviderId
+                  );
+                // A switched-off provider grants nothing, even if its account
+                // still holds an old group claim.
+                if (
+                  provider &&
+                  provider.is_active !== false &&
+                  provider.admin_group
+                ) {
                   log(
                     'info',
-                    `[AUTH] Syncing groups for user ${session.userId} using provider ${providerId} (Admin Group: ${provider.admin_group})`
+                    `[AUTH] Syncing groups for user ${session.userId} using provider ${accountProviderId} (Admin Group: ${provider.admin_group})`
                   );
-                  await syncUserGroups(
-                    { pool: authPool, userRepository, oidcProviderRepository },
-                    session.userId,
-                    provider.admin_group,
-                    provider.provider_id
-                  );
+                  checks.push({
+                    accountProviderId,
+                    adminGroup: provider.admin_group,
+                  });
                 }
               }
+              await syncUserGroups(
+                { pool: authPool, userRepository, oidcProviderRepository },
+                session.userId,
+                checks
+              );
             } finally {
               client.release();
             }
@@ -1011,7 +1045,9 @@ const auth = betterAuth({
     }),
     sso({
       modelName: 'sso_provider', // Map to my snake_case table
-      trustEmailVerified: true, // Trust that OIDC provider emails are verified
+      providersLimit: 0, // Providers are managed via /api/admin/oidc-settings
+      // Providers are configured by administrators; their email_verified claim is trusted.
+      trustEmailVerified: true,
       disableImplicitSignUp: false, // Allow implicit sign-up for OIDC users
       fields: {
         id: 'id',

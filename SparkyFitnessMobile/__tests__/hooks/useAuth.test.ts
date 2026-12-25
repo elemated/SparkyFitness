@@ -12,12 +12,17 @@ import { clearServerConfigCache } from '../../src/services/storage';
 import { clearBackgroundWater } from '../../src/services/backgroundWater';
 import { clearAndroidWidgetSnapshots } from '../../src/services/androidWidgetSyncService';
 import { addLog } from '../../src/services/LogService';
+import { endFastingActivity } from '../../src/services/fastingLiveActivity';
+import { clearIosTrackerWidgetSnapshots } from '../../src/services/trackerWidgetStorage';
 import {
   cancelChallengeWeekNotifications,
   dismissDeliveredChallengeWeekNotifications,
   enqueueChallengeWeekNotificationTask,
 } from '../../src/services/challengeWeekNotificationService';
 import { cancelMedicationRemindersForAccountChange } from '../../src/services/medicationReminderService';
+import { cancelImmunizationRemindersForAccountChange } from '../../src/services/immunizationReminderService';
+import { cancelSymptomNudgesForAccountChange } from '../../src/services/symptomReminderService';
+import { cancelCoachNotificationsForAccountChange } from '../../src/services/coachNotificationService';
 import { beginAccountChange } from '../../src/offline/accountGeneration';
 import { subscribeAccountChanged } from '../../src/offline/events';
 import { useGuidedCheckInStore } from '../../src/stores/guidedCheckInStore';
@@ -59,6 +64,14 @@ jest.mock('../../src/services/androidWidgetSyncService', () => ({
   clearAndroidWidgetSnapshots: jest.fn().mockResolvedValue(undefined),
 }));
 
+jest.mock('../../src/services/fastingLiveActivity', () => ({
+  endFastingActivity: jest.fn(),
+}));
+
+jest.mock('../../src/services/trackerWidgetStorage', () => ({
+  clearIosTrackerWidgetSnapshots: jest.fn(),
+}));
+
 jest.mock('../../src/services/LogService', () => ({
   addLog: jest.fn(),
 }));
@@ -84,6 +97,22 @@ jest.mock('../../src/offline/accountGeneration', () => {
 });
 jest.mock('../../src/services/medicationReminderService', () => ({
   cancelMedicationRemindersForAccountChange: jest
+    .fn()
+    .mockResolvedValue(undefined),
+}));
+jest.mock('../../src/services/immunizationReminderService', () => ({
+  cancelImmunizationRemindersForAccountChange: jest
+    .fn()
+    .mockResolvedValue(undefined),
+}));
+jest.mock('../../src/services/symptomReminderService', () => ({
+  cancelSymptomNudgesForAccountChange: jest.fn().mockResolvedValue(undefined),
+}));
+jest.mock('../../src/services/fuelingReminders', () => ({
+  cancelFuelingSession: jest.fn().mockResolvedValue(undefined),
+}));
+jest.mock('../../src/services/coachNotificationService', () => ({
+  cancelCoachNotificationsForAccountChange: jest
     .fn()
     .mockResolvedValue(undefined),
 }));
@@ -258,6 +287,9 @@ describe('useAuth', () => {
     // the previous account cannot be pushed again behind it.
     expect(clearAndroidWidgetSnapshots).toHaveBeenCalledTimes(1);
     expect(queriesLeftAtClear).toBe(0);
+    // Medicine names and the fasting timer must not outlive the account.
+    expect(clearIosTrackerWidgetSnapshots).toHaveBeenCalledTimes(1);
+    expect(endFastingActivity).toHaveBeenCalledTimes(1);
   });
 
   test('a failed widget snapshot clear is logged and the rest still runs', async () => {
@@ -294,7 +326,7 @@ describe('useAuth', () => {
     expect(dismissDeliveredChallengeWeekNotifications).toHaveBeenCalledTimes(1);
   });
 
-  test("identity changed callback cancels the previous account's medication reminders before it waits on the account change", async () => {
+  test("identity changed callback cancels the previous account's medication reminders, vaccine reminders and symptom nudges before it waits on the account change", async () => {
     let finishAccountChange: () => void = () => {};
     (beginAccountChange as jest.Mock).mockImplementationOnce(
       () =>
@@ -314,10 +346,26 @@ describe('useAuth', () => {
     // Queued before the first await, so the new account's reconcile comes
     // after it.
     expect(cancelMedicationRemindersForAccountChange).toHaveBeenCalledTimes(1);
+    expect(cancelImmunizationRemindersForAccountChange).toHaveBeenCalledTimes(
+      1
+    );
+    expect(cancelSymptomNudgesForAccountChange).toHaveBeenCalledTimes(1);
+    expect(cancelCoachNotificationsForAccountChange).toHaveBeenCalledTimes(1);
+    const coachReadyGate = (
+      cancelCoachNotificationsForAccountChange as jest.Mock
+    ).mock.calls[0][0] as Promise<void>;
+    expect(coachReadyGate).toBeInstanceOf(Promise);
+    let gateSettled = false;
+    void coachReadyGate.then(() => {
+      gateSettled = true;
+    });
+    await act(async () => {});
+    expect(gateSettled).toBe(false);
     await act(async () => {
       finishAccountChange();
       await done;
     });
+    expect(gateSettled).toBe(true);
   });
 
   test('identity changed callback tells the app the account changed only once the cookies are cleared', async () => {

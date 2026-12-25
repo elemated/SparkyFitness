@@ -2744,7 +2744,6 @@
   },
   "mealBuilder": {
     "linkedMeal": "Dílčí jídlo",
-    "linkedMealWebEdit": "Tuto ingredienci vnořeného jídla upravte ve webové aplikaci.",
     "editTitle": "Upravit jídlo",
     "createTitle": "Vytvořit jídlo",
     "loading": "Načítání jídla...",
@@ -3046,7 +3045,6 @@
       "analyzing": "Analýza etikety...",
       "retake": "Pořídit znovu",
       "usePhoto": "Použít fotografii",
-      "cropHelp": "Přetažením rohů orámujte nutriční tabulku.",
       "cropPhoto": "Fotka nutriční tabulky",
       "cropMove": "Posunout výřez štítku",
       "cropTopLeft": "Úchyt výřezu vlevo nahoře",
@@ -6342,9 +6340,6 @@
     "primary": "Hlavní nádoba",
     "hydrationFactor": "Hydratační faktor",
     "hydrationFactorHint": "Upravuje pouze započítanou vodu: 1 pro vodu, asi 0,9 pro kávu nebo čaj, 0 pro nápoj, který se vůbec nemá počítat jako voda. Kalorie, kofein a alkohol se vždy počítají celé.",
-    "linkedFood": "Propojená potravina",
-    "selectFood": "Vyberte potravinu (volitelné)",
-    "unlinkFood": "Odpojit potravinu",
     "linkedMealType": "Typ jídla",
     "noMealType": "Žádný (podle denní doby)",
     "delete": "Smazat nádobu",
@@ -6998,19 +6993,7 @@
     "countdownOff": "Vypnuto",
     "countdownSeconds": "{{seconds}} s",
     "holdCountdownTitle": "Odpočet před výdrží",
-    "holdCountdownSubtitle": "Obrazovka Připravte se 3, 2, 1 před začátkem časované výdrže, abyste se mohli dostat do pozice. Klepnutím ji přeskočíte.",
-    "mediaControlsTitle": "Ovládání médií",
-    "mediaAccessTitle": "Informace o přehrávané skladbě",
-    "mediaAccessEnabledSubtitle": "Hodinky zobrazují aktuální skladbu a interpreta a během tréninku ovládají média v telefonu.",
-    "mediaAccessDisabledSubtitle": "Přehrávání, přeskakování a hlasitost fungují automaticky. Povolte přístup k oznámením, aby hodinky mohly zobrazit i aktuální skladbu a interpreta. Ostatní oznámení se ignorují.",
-    "mediaAccessEnabled": "Povoleno",
-    "mediaAccessSetup": "Nastavit",
-    "mediaAccessA11yLabel": "{{title}}, {{status}}",
-    "mediaAccessDisclosureTitle": "Povolit přístup k oznámením?",
-    "mediaAccessDisclosureBody": "Android vyžaduje přístup k oznámením, aby bylo možné načíst aktuálně přehrávanou skladbu a interpreta pro vaše hodinky Wear OS. SparkyFitness čte pouze aktivní relace médií a ignoruje vaše zprávy i ostatní oznámení.",
-    "mediaAccessOpenSettings": "Otevřít Nastavení",
-    "mediaAccessOpenErrorTitle": "Nastavení se nepodařilo otevřít",
-    "mediaAccessOpenErrorBody": "Otevřete Nastavení Androidu → Oznámení → Čtení, odpovídání a ovládání oznámení a povolte SparkyFitness Media Controls."
+    "holdCountdownSubtitle": "Obrazovka Připravte se 3, 2, 1 před začátkem časované výdrže, abyste se mohli dostat do pozice. Klepnutím ji přeskočíte."
   },
   "progressPhotos": {
     "card": {
@@ -7267,7 +7250,6 @@
       "caloriesLabel": "Kalorie",
       "route": "Trasa",
       "routeA11y": "Trasa tohoto tréninku, od zelené tečky po červený kroužek",
-      "noRoute": "Není uložena žádná trasa GPS. Tréninky v interiéru ji nemají. Venkovní procházka má trasu jen tehdy, pokud ji Apple Health sdílelo při synchronizaci tréninku.",
       "heartRate": "Srdeční frekvence",
       "average": "Prům. {{value}}",
       "peak": "Max. {{value}}",
@@ -7394,8 +7376,7 @@
       "level": {
         "high": "Připraveni na náročný trénink.",
         "moderate": "Vhodné pro běžný trénink, ale ne pro ten nejtěžší.",
-        "low": "Nejste zregenerovaní. Lepší je lehký den nebo odpočinek.",
-        "noData": "Zatím není dost údajů. Zaznamenejte tréninky a spánek a uvidíte svou připravenost."
+        "low": "Nejste zregenerovaní. Lepší je lehký den nebo odpočinek."
       },
       "form": {
         "fresh": "Svěží: nedávný trénink je lehký ve srovnání s tím, co jste si vybudovali.",
@@ -7409,19 +7390,12 @@
         "restingHeartRate": "Klidová tepová frekvence",
         "hrv": "HRV"
       },
-      "vital": {
-        "hrv": "{{current}} ms oproti vašemu obvyklému {{baseline}} ms",
-        "hrvNights": "{{current}} ms oproti vašemu obvyklému {{baseline}} ms (medián z {{count}} nocí)",
-        "restingHeartRate": "{{current}} tep/min oproti vašemu obvyklému {{baseline}} tep/min",
-        "restingHeartRateNights": "{{current}} tep/min oproti vašemu obvyklému {{baseline}} tep/min (medián z {{count}} nocí)"
-      },
       "loadFailed": "Vaši připravenost se nepodařilo načíst.",
       "outOf": "připravenost ze 100",
       "fitness": "Kondice",
       "fatigue": "Únava",
       "formLabel": "Forma",
-      "title": "Připravenost a forma",
-      "subtitle": "Jak jste dnes připraveni, podle tréninkové formy, spánku a klidové tepové frekvence."
+      "title": "Připravenost a forma"
     },
     "paceZones": {
       "title": "Tempové zóny",
@@ -7442,11 +7416,9 @@
   },
   "aiSettings": {
     "server": {
-      "title": "Poskytovatel AI na serveru",
       "loading": "Kontrola…",
       "error": "Poskytovatele AI se nepodařilo zkontrolovat.",
-      "none": "Není nastaven žádný poskytovatel AI",
-      "description": "Používá se pro skenování etiket, pokud je nezpracuje některá z níže uvedených možností v zařízení. Poskytovatelé se nastavují ve webové aplikaci."
+      "none": "Není nastaven žádný poskytovatel AI"
     },
     "onDevice": {
       "title": "V zařízení (Apple Intelligence)",
@@ -9820,10 +9792,7 @@
       "description": "Vaše cílová hmotnost. Grafy hmotnosti ji využívají k zobrazení vašeho pokroku.",
       "placeholder": "Cílová hmotnost ({{unit}})",
       "invalid": "Zadejte hmotnost větší než nula.",
-      "save": "Uložit cílovou hmotnost",
-      "clear": "Vymazat",
-      "saved": "Cílová hmotnost byla uložena.",
-      "saveFailed": "Cílovou hmotnost se nepodařilo uložit."
+      "clear": "Vymazat"
     },
     "meals": {
       "mustBe100": "Procenta jídel musí dávat dohromady 100 %.",
@@ -10028,7 +9997,6 @@
     "daysLogged": "Zaznamenané dny",
     "dailyAverages": "Denní průměry",
     "loadFailed": "Nepodařilo se načíst nutriční data",
-    "empty": "V tomto období není zaznamenáno žádné jídlo",
     "kcalWithUnit": "{{value}} {{unit}}",
     "grams": "{{value}} g",
     "changeHint": "{{change}} oproti předchozím {{days}} dnům",
@@ -11036,7 +11004,6 @@
     "result": {
       "missing": "Tento test už není uložen.",
       "when": "{{date}} · {{test}}",
-      "derived": "Prahové tempo {{pace}}. Na 5 km to odpovídá asi {{time}}.",
       "changeTitle": "Od vašeho testu dne {{date}}",
       "changeThreshold": "Prahové tempo: {{change}}.",
       "pacesTitle": "Vaše tréninková tempa",

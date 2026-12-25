@@ -4915,7 +4915,6 @@
     "removeFromFavorites": "Odebrat z oblíbených",
     "notes": "Poznámky",
     "failedToRefreshFoodFromSource": "Obnovení dat o jídle ze zdroje se nezdařilo.",
-    "foodRefreshedFromSource": "Data o jídle byla obnovena ze zdroje. Zkontrolujte je a uložte pro použití.",
     "manual": "Ručně",
     "bulkDeleteDescription": "Odebrat těchto {{count}} potravin z knihovny a ze všech jídel a jídelníčků. Již zaznamenané položky zůstanou v deníku.",
     "deleteKeepsDiaryHint": "Smazáním se potravina odebere z knihovny, jídel a jídelníčků. Záznamy v deníku si ponechají název, značku a nutriční hodnoty.",
@@ -8059,10 +8058,7 @@
     "primaryUpdated": "Výchozí nádoba byla změněna.",
     "modeLinked": "Jedním stisknutím zapíšete níže uvedené jídlo do deníku a připíšete jeho vodu.",
     "modePlain": "Jedním stisknutím připíšete tento objem čisté vody.",
-    "linkFood": "Propojit s potravinou",
-    "linkedFood": "Propojená potravina",
     "unlinkFood": "Odpojit",
-    "searchFood": "Vyhledat potravinu k propojení",
     "selectMealType": "Kategorie jídla",
     "selectMealTypePlaceholder": "Vyberte kategorii jídla (volitelné)",
     "hydrationFactor": "Faktor hydratace",
@@ -8122,9 +8118,6 @@
     "now": "Nyní",
     "setMealDefault": "Nastavit výchozí čas jídla ({{time}})",
     "default": "Výchozí",
-    "customUnit": "Vlastní jednotka...",
-    "unitName": "Název jednotky",
-    "unitNamePlaceholder": "např. plátek, tyčinka, odměrka",
     "numberPlaceholder": "např. 1",
     "manualConversion": "Tyto jednotky nelze převést automaticky — zadejte, kolik jednotek {{baseUnit}} odpovídá 1 {{unit}}.",
     "aiEstimateConfidence": "Spolehlivost odhadu AI: {{confidence}}",
@@ -8148,7 +8141,6 @@
     "loadingUnits": "Načítání jednotek...",
     "quantity": "Množství",
     "unit": "Jednotka",
-    "customUnit": "Vlastní jednotka...",
     "meal": "Jídlo",
     "selectMeal": "Vyberte jídlo",
     "timeOptional": "Čas (volitelný)",
@@ -8158,8 +8150,6 @@
     "now": "Nyní",
     "setMealDefault": "Nastavit výchozí čas jídla ({{time}})",
     "default": "Výchozí",
-    "unitName": "Název jednotky",
-    "unitNamePlaceholder": "např. plátek, tyčinka, odměrka",
     "numberPlaceholder": "např. 1",
     "manualConversion": "Tyto jednotky nelze převést automaticky — zadejte, kolik jednotek {{baseUnit}} odpovídá 1 {{unit}}.",
     "aiEstimateConfidence": "Spolehlivost odhadu AI: {{confidence}}",
@@ -10138,7 +10128,6 @@
   },
   "fitnessFatigue": {
     "title": "Připravenost a forma",
-    "subtitle": "Jak jste dnes připraveni, podle tréninkové formy, spánku a klidové tepové frekvence.",
     "loadFailed": "Připravenost a formu se nepodařilo načíst.",
     "outOf": "připravenost ze 100",
     "fitness": "Kondice",
@@ -10148,8 +10137,7 @@
     "level": {
       "high": "Připraveni na náročný trénink.",
       "moderate": "Vhodné pro běžný trénink, ale ne pro ten nejtěžší.",
-      "low": "Nejste zregenerovaní. Lepší je lehký den nebo odpočinek.",
-      "noData": "Zatím není dost údajů. Zaznamenejte tréninky a spánek a uvidíte svou připravenost."
+      "low": "Nejste zregenerovaní. Lepší je lehký den nebo odpočinek."
     },
     "status": {
       "fresh": "Svěží: nedávný trénink je lehký ve srovnání s tím, co jste si vybudovali.",
@@ -10162,12 +10150,6 @@
       "sleep": "Spánek",
       "restingHeartRate": "Klidová tepová frekvence",
       "hrv": "HRV"
-    },
-    "vital": {
-      "hrv": "{{current}} ms oproti vašemu obvyklému {{baseline}} ms",
-      "hrvNights": "{{current}} ms oproti vašemu obvyklému {{baseline}} ms (medián z {{count}} nocí)",
-      "restingHeartRate": "{{current}} tep/min oproti vašemu obvyklému {{baseline}} tep/min",
-      "restingHeartRateNights": "{{current}} tep/min oproti vašemu obvyklému {{baseline}} tep/min (medián z {{count}} nocí)"
     }
   },
   "runEstimates": {

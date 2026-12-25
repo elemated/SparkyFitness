@@ -5,56 +5,40 @@ import {
   isDemoEmail,
 } from '../../middleware/demoGuardMiddleware.js';
 import authService from '../../services/authService.js';
+import { menstruationStatusSchema } from '@workspace/shared';
 import { makeIpRateLimit } from '../../middleware/ipRateLimit.js';
-// @ts-expect-error TS(7016): Could not find a declaration file for module 'mult... Remove this comment to see the full error message
-import multer from 'multer';
-import path from 'path';
-import fs from 'fs';
+import { ipKeyGenerator, rateLimit } from 'express-rate-limit';
+import { getClientIp } from '../../utils/clientIp.js';
+import type { MfaStatusResponse } from '@workspace/shared';
+import { isSmtpConfigured } from '../../services/emailService.js';
+import { randomUUID } from 'node:crypto';
+import path from 'node:path';
+import fs from 'node:fs';
 import { log } from '../../config/logging.js';
-import { fileURLToPath } from 'url';
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
+import {
+  avatarUploadError,
+  processAvatar,
+  uploadAvatar,
+} from '../../middleware/avatarUpload.js';
+import {
+  isSafePathSegment,
+  UPLOADS_BASE_DIR,
+} from '../../utils/uploadsPath.js';
 
 const router = express.Router();
-const baseUploadsDir = process.env.SPARKY_FITNESS_CUSTOM_UPLOADS_DIRECTORY
-  ? path.resolve(process.env.SPARKY_FITNESS_CUSTOM_UPLOADS_DIRECTORY)
-  : path.join(__dirname, '../../uploads');
-const UPLOADS_DIR = path.join(baseUploadsDir, 'avatars');
-log('info', 'UserProfileRoutes UPLOADS_DIR:', UPLOADS_DIR);
-// Ensure the uploads directory exists
-fs.mkdirSync(UPLOADS_DIR, { recursive: true });
-const storage = multer.diskStorage({
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  destination: (req: any, file: any, cb: any) => {
-    cb(null, UPLOADS_DIR);
-  },
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  filename: (req: any, file: any, cb: any) => {
-    const uniqueSuffix = Date.now() + '-' + Math.round(Math.random() * 1e9);
-    const fileExtension = path.extname(file.originalname);
-    cb(null, req.userId + '-' + uniqueSuffix + fileExtension);
-  },
+// The sign-in gate asks for this on open and on resume; keep a stuck client
+// from asking in a loop.
+const mfaStatusRateLimiter = rateLimit({
+  windowMs: 60_000,
+  limit: 300,
+  standardHeaders: false,
+  legacyHeaders: false,
+  keyGenerator: (req) => ipKeyGenerator(getClientIp(req)),
 });
+const UPLOADS_DIR = path.join(UPLOADS_BASE_DIR, 'avatars');
 // Email->userId lookup is an existence/UUID oracle; without a limit it can be
 // enumerated freely by any authenticated caller (including read-only API keys).
 const findByEmailRateLimit = makeIpRateLimit('find-by-email', 20, 60 * 1000);
-const upload = multer({
-  storage: storage,
-  limits: { fileSize: 5 * 1024 * 1024 }, // 5MB limit
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  fileFilter: (req: any, file: any, cb: any) => {
-    const allowedTypes = /jpeg|jpg|png|gif/;
-    const extname = allowedTypes.test(
-      path.extname(file.originalname).toLowerCase()
-    );
-    const mimetype = allowedTypes.test(file.mimetype);
-    if (mimetype && extname) {
-      return cb(null, true);
-    } else {
-      cb(new Error('Only images (jpeg, jpg, png, gif) are allowed.'));
-    }
-  },
-});
 /**
  * @swagger
  * /identity/user:
@@ -299,6 +283,11 @@ router.get('/profiles', authenticate, async (req, res, next) => {
  *                 type: string
  *               gender:
  *                 type: string
+ *               menstruation_status:
+ *                 type: string
+ *                 nullable: true
+ *                 enum: [menstruating, not_menstruating, postmenopausal]
+ *                 description: Women only, optional. Read only by the D-A-CH and EFSA nutrient options. Leave it out to keep the stored value; null clears it.
  *     responses:
  *       200:
  *         description: Profile updated successfully.
@@ -318,6 +307,19 @@ router.put('/profiles', authenticate, async (req, res, next) => {
       return res
         .status(400)
         .json({ error: 'Request body must be a JSON object.' });
+    }
+    if ('menstruation_status' in req.body) {
+      const parsed = menstruationStatusSchema
+        .nullable()
+        .safeParse(req.body.menstruation_status);
+      if (!parsed.success) {
+        return res.status(400).json({
+          error: 'Invalid request body',
+          details: {
+            menstruation_status: parsed.error.issues.map((i) => i.message),
+          },
+        });
+      }
     }
     // Profile updates should apply to the active user context
     const updatedProfile = await authService.updateUserProfile(
@@ -425,7 +427,11 @@ router.post(
  *   post:
  *     summary: Upload user avatar
  *     tags: [Identity & Security]
- *     description: Uploads a new avatar image for the authenticated user.
+ *     description: |
+ *       Upload a JPEG or PNG up to 50 megapixels or a GIF up to 60 frames and
+ *       16 megapixels across all frames. The file limit is 5 MB. Images fit
+ *       within 512 by 512 pixels without cropping or enlarging. Each signed-in
+ *       account can attempt five uploads per minute.
  *     security:
  *       - cookieAuth: []
  *     requestBody:
@@ -452,9 +458,15 @@ router.post(
  *                 avatar_url:
  *                   type: string
  *       400:
- *         description: No file uploaded or invalid file type.
+ *         description: Missing or invalid image, or pixel or frame limit exceeded.
  *       401:
  *         description: Unauthorized.
+ *       413:
+ *         description: Avatar exceeds the 5 MB limit.
+ *       429:
+ *         description: Account upload limit reached. Retry-After gives the wait in seconds.
+ *       503:
+ *         description: Avatar processing is busy. Retry-After gives the wait in seconds.
  *       500:
  *         description: Internal server error.
  */
@@ -462,33 +474,38 @@ router.post(
   '/profiles/avatar',
   authenticate,
   demoGuard,
-  upload.single('avatar'),
-  async (req, res, next) => {
-    try {
-      // @ts-expect-error TS(2339): Property 'file' does not exist on type 'Request<{}... Remove this comment to see the full error message
-      if (!req.file) {
-        return res
-          .status(400)
-          .json({ error: 'No file uploaded or invalid file type.' });
-      }
-      // The avatar URL should be a relative path that the frontend can use.
-      // The logic for serving the file will handle the rest.
-      // @ts-expect-error TS(2339): Property 'file' does not exist on type 'Request<{}... Remove this comment to see the full error message
-      const avatarUrl = `/uploads/avatars/${req.file.filename}`;
-      // Update the profile of the active user context
+  uploadAvatar,
+  async (req: express.Request, res: express.Response) => {
+    const avatar = await processAvatar(req, res);
+    if (!avatar) return;
 
+    const filename = `${randomUUID()}.${avatar.ext}`;
+    const avatarPath = path.join(UPLOADS_DIR, filename);
+    const avatarUrl = `/uploads/avatars/${filename}`;
+    await fs.promises.mkdir(UPLOADS_DIR, { recursive: true });
+    const handle = await fs.promises.open(avatarPath, 'wx');
+    try {
+      try {
+        await handle.writeFile(avatar.buffer);
+      } finally {
+        await handle.close();
+      }
       await authService.updateUserProfile(req.userId, {
         avatar_url: avatarUrl,
       });
-      res.status(200).json({
-        message: 'Avatar uploaded successfully.',
-        avatar_url: avatarUrl,
-      });
     } catch (error) {
-      log('error', 'Error in avatar upload route:', error);
-      next(error);
+      await fs.promises.unlink(avatarPath).catch((cleanupError) => {
+        log('error', 'Failed to remove unsaved avatar', cleanupError);
+      });
+      throw error;
     }
-  }
+
+    res.status(200).json({
+      message: 'Avatar uploaded successfully.',
+      avatar_url: avatarUrl,
+    });
+  },
+  avatarUploadError
 );
 /**
  * @swagger
@@ -522,12 +539,13 @@ router.post(
 router.get('/profiles/avatar/:filename', authenticate, (req, res, next) => {
   try {
     const { filename } = req.params;
-    const avatarPath = path.join(UPLOADS_DIR, filename);
-    // Security check: Ensure the filename is safe to prevent directory traversal
-    if (filename.includes('..')) {
+    if (!isSafePathSegment(filename)) {
       return res.status(400).json({ error: 'Invalid filename.' });
     }
+    const avatarPath = path.join(UPLOADS_DIR, filename);
     if (fs.existsSync(avatarPath)) {
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Content-Disposition', 'attachment');
       res.sendFile(avatarPath);
     } else {
       res.status(404).json({ error: 'Avatar not found.' });
@@ -537,6 +555,57 @@ router.get('/profiles/avatar/:filename', authenticate, (req, res, next) => {
     next(error);
   }
 });
+/**
+ * @swagger
+ * /identity/mfa-status:
+ *   get:
+ *     summary: Two-step sign-in requirement for the signed-in user
+ *     tags: [Identity & Security]
+ *     description: >
+ *       Whether the server requires two-step sign-in ("Enforce MFA for all
+ *       users"), whether the signed-in person already has it (TOTP or email
+ *       codes, or no password so they sign in only by passkey or SSO), and
+ *       whether email codes can be offered. Reachable before the person has
+ *       set up MFA.
+ *     responses:
+ *       200:
+ *         description: The requirement and the person's state.
+ *         content:
+ *           application/json:
+ *             schema:
+ *               type: object
+ *               required: [required, enrolled, emailCodesAvailable]
+ *               properties:
+ *                 required:
+ *                   type: boolean
+ *                 enrolled:
+ *                   type: boolean
+ *                 emailCodesAvailable:
+ *                   type: boolean
+ *       401:
+ *         description: Not signed in.
+ */
+router.get(
+  '/mfa-status',
+  mfaStatusRateLimiter,
+  authenticate,
+  (req, res, next) => {
+    try {
+      // authenticate worked this out for the session; the demo account is never
+      // required to enrol, and an impersonation session follows the admin who
+      // started it.
+      const state = req.mfaState ?? { required: false, enrolled: true };
+      const body: MfaStatusResponse = {
+        required: state.required,
+        enrolled: state.enrolled,
+        emailCodesAvailable: isSmtpConfigured(),
+      };
+      res.json(body);
+    } catch (error) {
+      next(error);
+    }
+  }
+);
 /**
  * @swagger
  * /identity/mfa/email-toggle:
@@ -563,7 +632,7 @@ router.get('/profiles/avatar/:filename', authenticate, (req, res, next) => {
  *       200:
  *         description: MFA settings updated successfully.
  *       400:
- *         description: enabled is missing or not a boolean.
+ *         description: enabled is missing or not a boolean, or email codes were asked for while the server cannot send email.
  *       401:
  *         description: Current password is incorrect.
  */
@@ -576,6 +645,22 @@ router.post(
     if (typeof enabled !== 'boolean') {
       return res.status(400).json({ error: 'enabled must be a boolean.' });
     }
+    // Sign-in security is the person's own to change: a key (which this route
+    // stays open to before enrolment) must not be able to satisfy it for them.
+    if (req.viaApiKey) {
+      return res.status(403).json({
+        error: 'Sign-in security cannot be changed with an API key.',
+      });
+    }
+    // Codes are sent by email, so without the server's email settings they
+    // could never arrive and the person could not sign in again.
+    if (enabled && !isSmtpConfigured()) {
+      return res.status(400).json({
+        error:
+          'Email codes are not available because this server cannot send email.',
+        code: 'EMAIL_MFA_UNAVAILABLE',
+      });
+    }
     try {
       // Security: MFA settings must apply to the authenticated user
       // Turning email MFA off needs the current password, like Better Auth's
@@ -587,21 +672,21 @@ router.post(
         );
       }
 
-      const user = await authService.getUser(req.authenticatedUserId);
-      const totpEnabled = !!user.mfa_totp_enabled;
-      const globalMfaState = enabled || totpEnabled;
+      // The authenticator app's own flag is left alone: it is set when setup
+      // starts, and the repository decides the global flag from a verified one.
       await authService.updateUserMfaSettings(
         req.authenticatedUserId,
         undefined, // mfaSecret
-        totpEnabled, // mfa_totp_enabled (specifically TOTP)
+        undefined, // mfa_totp_enabled
         enabled, // mfaEmailEnabled
         undefined, // mfaRecoveryCodes
         undefined // mfaEnforced
       );
+      const updated = await authService.getUser(req.authenticatedUserId);
       res.status(200).json({
         message: `Email MFA ${enabled ? 'enabled' : 'disabled'} successfully.`,
         mfaEmailEnabled: enabled,
-        twoFactorEnabled: globalMfaState,
+        twoFactorEnabled: !!updated.two_factor_enabled,
       });
     } catch (error) {
       log(

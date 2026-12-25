@@ -10,12 +10,19 @@ import preferenceRepository from '../models/preferenceRepository.js';
 import workoutPresetRepository from '../models/workoutPresetRepository.js';
 import { v4 as uuidv4 } from 'uuid';
 import { log } from '../config/logging.js';
+import { isUniqueViolationOn } from '../utils/uniqueViolation.js';
+import { noteExerciseAdopted } from '../utils/exerciseImportOwnership.js';
 import wgerService from '../integrations/wger/wgerService.js';
 import nutritionixService from '../integrations/nutritionix/nutritionixService.js';
 import { downloadImage } from '../utils/imageDownloader.js';
 import calorieCalculationService, {
   type PreparedCalorieEstimator,
 } from './CalorieCalculationService.js';
+import {
+  emitWebhookEvent,
+  isUserInitiatedWebhookSource,
+  resolveWebhookInterface,
+} from './webhookService.js';
 import fs from 'fs';
 import { resolveExerciseIdToUuid } from '../utils/uuidUtils.js';
 import { normalizeToStringArray } from '../utils/exerciseJsonFields.js';
@@ -31,6 +38,7 @@ import {
   DEFAULT_CSV_FORMAT,
   PROGRESSION_HISTORY_SESSIONS,
   type ActivitySport,
+  type CreateExerciseEntryRequest,
   type CreatePresetSessionRequest,
   type PresetSessionExerciseRequest,
   type PresetSessionResponse,
@@ -50,6 +58,88 @@ import {
 } from '../integrations/wger/wgerNameMapping.js';
 import { ExternalProviderType } from '../types/externalProvider.js';
 import { removeUnusedEntryImage } from './exerciseEntryImageService.js';
+import { ValidationError } from '../utils/errors.js';
+import {
+  EXERCISE_ENTRY_MAX_ACTIVITY_DETAILS,
+  EXERCISE_ENTRY_MAX_SETS,
+  EXERCISE_IMPORT_MAX_IMAGES,
+  EXERCISE_IMPORT_MAX_IMAGES_PER_ROW,
+  EXERCISE_IMPORT_MAX_ROWS,
+  EXERCISE_SESSION_MAX_EXERCISES,
+  WORKOUT_SESSION_MAX_TOTAL_SETS,
+  exerciseImportImageUrls,
+} from '@workspace/shared';
+
+function assertExerciseWriteBounds(
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  data: any,
+  label = 'Exercise write'
+): void {
+  if (!data || typeof data !== 'object') return;
+  const checkSets = (sets: unknown, where: string) => {
+    if (sets === undefined || sets === null) return;
+    if (!Array.isArray(sets) || sets.length > EXERCISE_ENTRY_MAX_SETS) {
+      throw new ValidationError(
+        `${where}: sets must be an array of at most ${EXERCISE_ENTRY_MAX_SETS} items.`
+      );
+    }
+  };
+  checkSets(data.sets, label);
+  if (
+    data.activity_details !== undefined &&
+    (!Array.isArray(data.activity_details) ||
+      data.activity_details.length > EXERCISE_ENTRY_MAX_ACTIVITY_DETAILS)
+  ) {
+    throw new ValidationError(
+      `${label}: activity_details must be an array of at most ${EXERCISE_ENTRY_MAX_ACTIVITY_DETAILS} items.`
+    );
+  }
+  if (data.exercises !== undefined) {
+    if (
+      !Array.isArray(data.exercises) ||
+      data.exercises.length > EXERCISE_SESSION_MAX_EXERCISES
+    ) {
+      throw new ValidationError(
+        `${label}: exercises must be an array of at most ${EXERCISE_SESSION_MAX_EXERCISES} items.`
+      );
+    }
+    let totalSets = 0;
+    data.exercises.forEach((exercise: unknown, index: number) => {
+      if (exercise && typeof exercise === 'object') {
+        const sets = (exercise as { sets?: unknown }).sets;
+        checkSets(sets, `${label} exercise ${index + 1}`);
+        if (Array.isArray(sets)) totalSets += sets.length;
+      }
+    });
+    if (totalSets > WORKOUT_SESSION_MAX_TOTAL_SETS) {
+      throw new ValidationError(
+        `${label}: exercises may contain at most ${WORKOUT_SESSION_MAX_TOTAL_SETS} sets in total.`
+      );
+    }
+  }
+}
+
+/**
+ * Refuses an import whose rows list more images than one request may fetch,
+ * before anything is saved or downloaded, so no row silently loses images.
+ */
+function assertImportImageLimits(rows: readonly { images?: unknown }[]): void {
+  let total = 0;
+  rows.forEach((row, index) => {
+    const count = exerciseImportImageUrls(row.images).length;
+    if (count > EXERCISE_IMPORT_MAX_IMAGES_PER_ROW) {
+      throw new ValidationError(
+        `Row ${index + 1} lists ${count} images (maximum ${EXERCISE_IMPORT_MAX_IMAGES_PER_ROW} per exercise).`
+      );
+    }
+    total += count;
+  });
+  if (total > EXERCISE_IMPORT_MAX_IMAGES) {
+    throw new ValidationError(
+      `This import lists ${total} images (maximum ${EXERCISE_IMPORT_MAX_IMAGES} per import). Split it into smaller files.`
+    );
+  }
+}
 
 async function getExercisesWithPagination(
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -472,6 +562,7 @@ async function createExerciseEntry(
   options: { skipDuplicateCheck?: boolean; entrySource?: string } = {}
 ) {
   try {
+    assertExerciseWriteBounds(entryData, 'Exercise entry');
     const { entrySource = 'Manual', ...createOptions } = options;
     const snapshotEntryData = await prepareExerciseEntryForCreate(
       authenticatedUserId,
@@ -501,6 +592,22 @@ async function createExerciseEntry(
           }
         );
       }
+    }
+    if (isUserInitiatedWebhookSource(newEntry?.source ?? entryData?.source)) {
+      emitWebhookEvent(
+        authenticatedUserId,
+        'exercise.logged',
+        {
+          id: newEntry?.id,
+          entry_date: newEntry?.entry_date ?? entryData?.entry_date,
+          exercise_name: newEntry?.exercise_name ?? entryData?.exercise_name,
+          duration_minutes:
+            newEntry?.duration_minutes ?? entryData?.duration_minutes,
+          calories_burned:
+            newEntry?.calories_burned ?? entryData?.calories_burned,
+        },
+        resolveWebhookInterface(newEntry?.source ?? entryData?.source)
+      );
     }
     return newEntry;
   } catch (error) {
@@ -566,6 +673,7 @@ async function updateExerciseEntry(
     Partial<Pick<PresetSessionExerciseRequest, 'sort_order' | 'superset_group'>>
 ) {
   try {
+    assertExerciseWriteBounds(updateData, 'Exercise entry update');
     const existingEntry = await exerciseEntryDb.getExerciseEntryById(
       id,
       authenticatedUserId
@@ -625,8 +733,20 @@ async function updateExerciseEntry(
         (resolvedRequest.exercise_id !== undefined ||
           existingEntry.exercise_id === estimateExerciseId)
       ) {
+        // An edit of the same exercise rates the sets by the volume counting
+        // the entry holds under the lock, which another person's later change
+        // to a shared exercise has not reached, whether the request leaves the
+        // exercise out or repeats its id. A replaced exercise uses the
+        // library's.
+        const loggedConvention =
+          (resolvedRequest.exercise_id === undefined ||
+            resolvedRequest.exercise_id === existingEntry.exercise_id) &&
+          typeof existingEntry.load_convention === 'string'
+            ? existingEntry.load_convention
+            : undefined;
         const caloriesPerHour = estimateCaloriesFromSets?.(
-          resolvedRequest.sets
+          resolvedRequest.sets,
+          loggedConvention
         );
         // A watch-measured figure (active_calories) beats the formula, same
         // rule as the grouped-session edit path.
@@ -801,14 +921,15 @@ async function updateExerciseEntry(
     throw error;
   }
 }
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-async function deleteExerciseEntry(authenticatedUserId: any, id: any) {
+async function deleteExerciseEntry(authenticatedUserId: string, id: string) {
   try {
     const entryOwnerId = await exerciseEntryDb.getExerciseEntryOwnerId(
       id,
       authenticatedUserId
     );
-    if (!entryOwnerId) {
+    // RLS also shows entries of anyone who gave the actor access, so the entry
+    // must belong to the account being worked in.
+    if (entryOwnerId !== authenticatedUserId) {
       throw new Error('Exercise entry not found.');
     }
     const entry = await exerciseEntryDb.getExerciseEntryById(id, entryOwnerId);
@@ -1181,7 +1302,8 @@ async function searchExternalExercises(
           category: exercise.category?.name ?? 'Uncategorized',
           modality: deriveExerciseModality(
             exercise.category?.name,
-            exercise.equipment.map((e) => e.name)
+            exercise.equipment.map((e) => e.name),
+            exercise.name
           ),
           calories_per_hour: 0,
           source: 'wger',
@@ -1234,7 +1356,8 @@ async function searchExternalExercises(
         category: exercise.category,
         modality: deriveExerciseModality(
           exercise.category,
-          normalizeToStringArray(exercise.equipment)
+          normalizeToStringArray(exercise.equipment),
+          exercise.name
         ),
         calories_per_hour: 0,
         description: exercise.description,
@@ -1445,9 +1568,15 @@ async function addNutritionixExerciseToUserExercises(
     throw error;
   }
 }
+/** The (user_id, source, source_id) index a concurrent import can lose on. */
+const EXERCISE_SOURCE_UNIQUE_INDEX =
+  'idx_exercises_user_source_source_id_unique';
 async function addFreeExerciseDBExerciseToUserExercises(
   authenticatedUserId: string,
-  freeExerciseDBId: string
+  freeExerciseDBId: string,
+  // Called with the new exercise's id only when this call inserted it (not when
+  // an existing copy was returned), so a caller can undo just its own inserts.
+  onCreated?: (exerciseId: string) => void
 ) {
   const { default: freeExerciseDBService } =
     await import('../integrations/freeexercisedb/FreeExerciseDBService.js');
@@ -1461,6 +1590,10 @@ async function addFreeExerciseDBExerciseToUserExercises(
       authenticatedUserId
     );
     if (existingExercise) {
+      // A built-in program import may have inserted this row a moment ago and
+      // still hold it in its rollback list: note that this request now counts
+      // on it, so that rollback leaves it in place.
+      noteExerciseAdopted(existingExercise.id);
       return existingExercise;
     }
     const exerciseDetails =
@@ -1469,9 +1602,9 @@ async function addFreeExerciseDBExerciseToUserExercises(
       throw new Error('Free-Exercise-DB exercise not found.');
     }
     // Persist the path downloadImage actually wrote, not the upstream one:
-    // resolveImageFileName appends a URL hash (`0.jpg` -> `0_ab12cd34.jpg`), so
-    // storing the upstream `Name/0.jpg` pointed every thumbnail at a file that
-    // does not exist. Strip the `/uploads/exercises/` prefix to match the
+    // downloadImage appends a URL hash and a content hash (`0.jpg` ->
+    // `0_ab12cd34_0123456789ab.jpg`), so storing the upstream `Name/0.jpg`
+    // pointed every thumbnail at a file that does not exist. Strip the `/uploads/exercises/` prefix to match the
     // relative shape the wger importer stores.
     const localImagePaths = await Promise.all(
       // @ts-expect-error TS(2571): Object is of type 'unknown'.
@@ -1531,6 +1664,14 @@ async function addFreeExerciseDBExerciseToUserExercises(
       instructions,
       // @ts-expect-error TS(2571): Object is of type 'unknown'.
       category: exerciseDetails.category,
+      modality: deriveExerciseModality(
+        // @ts-expect-error TS(2571): Object is of type 'unknown'.
+        exerciseDetails.category,
+        // @ts-expect-error TS(2571): Object is of type 'unknown'.
+        normalizeToStringArray(exerciseDetails.equipment),
+        // @ts-expect-error TS(2571): Object is of type 'unknown'.
+        exerciseDetails.name
+      ),
       // @ts-expect-error TS(2571): Object is of type 'unknown'.
       images: localImagePaths.filter((p): p is string => p !== null), // Local upload paths — createExercise handles JSON.stringify
       calories_per_hour:
@@ -1548,8 +1689,26 @@ async function addFreeExerciseDBExerciseToUserExercises(
       shared_with_public: false, // Imported exercises are private by default
     };
     const newExercise = await exerciseDb.createExercise(exerciseData);
+    onCreated?.(newExercise.id);
     return newExercise;
   } catch (error) {
+    // Two imports of the same sheet at once both miss the lookup above and
+    // race for the (user_id, source, source_id) unique index: the one that
+    // loses reads back the row the winner wrote, so both callers get the same
+    // exercise, exactly as two sequential imports would.
+    if (isUniqueViolationOn(error, EXERCISE_SOURCE_UNIQUE_INDEX)) {
+      const saved = await exerciseDb.getExerciseBySourceAndSourceId(
+        'free-exercise-db',
+        freeExerciseDBId,
+        authenticatedUserId
+      );
+      if (saved) {
+        // Same as the lookup above: the winner may be an import that could
+        // still take this row back, and this request reports it as saved.
+        noteExerciseAdopted(saved.id);
+        return saved;
+      }
+    }
     log(
       'error',
       `Error adding Free-Exercise-DB exercise ${freeExerciseDBId} for user ${authenticatedUserId}:`,
@@ -1715,11 +1874,18 @@ async function getExerciseHistory(
   }
 }
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-async function importExercisesFromCSV(authenticatedUserId: any, filePath: any) {
+async function importExercisesFromCSV(
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  authenticatedUserId: any,
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  filePath: any,
+  options: { signal?: AbortSignal } = {}
+) {
   let createdCount = 0;
   let updatedCount = 0;
   let failedCount = 0;
   const failedRows = [];
+  const imageDeadlineAt = Date.now() + 120_000;
   try {
     const fileContent = fs.readFileSync(filePath, 'utf8');
     // parseCsv (shared, not a raw papa.parse call) so delimiter detection
@@ -1737,6 +1903,12 @@ async function importExercisesFromCSV(authenticatedUserId: any, filePath: any) {
       log('error', 'CSV parsing error:', fatal);
       throw new Error(fatal.message);
     }
+    if (data.length > EXERCISE_IMPORT_MAX_ROWS) {
+      throw new ValidationError(
+        `Too many exercises in one file (maximum ${EXERCISE_IMPORT_MAX_ROWS}).`
+      );
+    }
+    assertImportImageLimits(data);
     const warningRowIndices = new Set<number>();
     if (warnings.length > 0) {
       log('warn', 'CSV parsing warnings:', warnings);
@@ -1752,6 +1924,7 @@ async function importExercisesFromCSV(authenticatedUserId: any, filePath: any) {
       }
     }
     for (let i = 0; i < data.length; i++) {
+      if (options.signal?.aborted) break;
       if (warningRowIndices.has(i)) continue;
       const row = data[i];
       try {
@@ -1805,15 +1978,17 @@ async function importExercisesFromCSV(authenticatedUserId: any, filePath: any) {
         };
         // Handle images: download and store local paths
         if (row.images) {
-          // eslint-disable-next-line @typescript-eslint/no-explicit-any
-          const imageUrls = row.images.split(',').map((url: any) => url.trim());
+          const imageUrls = exerciseImportImageUrls(row.images);
           const localImagePaths = [];
           const exerciseFolderName = exerciseName.replace(/[^a-zA-Z0-9]/g, '_');
           for (const imageUrl of imageUrls) {
+            if (options.signal?.aborted || Date.now() >= imageDeadlineAt) break;
             try {
               const localPath = await downloadImage(
                 imageUrl,
-                exerciseFolderName
+                exerciseFolderName,
+                'exercises',
+                { deadlineAt: imageDeadlineAt, signal: options.signal }
               );
               localImagePaths.push(localPath);
             } catch (imgError) {
@@ -2037,6 +2212,7 @@ async function createOrReplayGroupedWorkoutSession(
   actingUserId: string,
   sessionData: CreatePresetSessionRequest
 ): Promise<{ session: PresetSessionResponse; replayed: boolean }> {
+  assertExerciseWriteBounds(sessionData, 'Workout session');
   const clientSessionId = sessionData.id ?? null;
   if (clientSessionId !== null) {
     const existing = await getGroupedExerciseSessionById(
@@ -2070,6 +2246,62 @@ async function createOrReplayGroupedWorkoutSession(
   }
 }
 
+const AUTOSAVE_MUTATION_RECEIPT_PROVIDER = 'SparkyFitnessMobile';
+const AUTOSAVE_MUTATION_RECEIPT_DETAIL_TYPE =
+  'autosave_mutation_receipt_raw_data';
+
+function stampAutosaveMutationReceiptDetailData(
+  providerName: string,
+  detailType: string,
+  detailData: unknown,
+  committedRevisionRaw: unknown
+): unknown {
+  if (
+    providerName !== AUTOSAVE_MUTATION_RECEIPT_PROVIDER ||
+    detailType !== AUTOSAVE_MUTATION_RECEIPT_DETAIL_TYPE
+  ) {
+    return detailData;
+  }
+  let normalizedDetailData = detailData;
+  if (typeof normalizedDetailData === 'string') {
+    try {
+      normalizedDetailData = JSON.parse(normalizedDetailData);
+    } catch {
+      throw createServiceError(
+        400,
+        'Invalid autosave mutation receipt detail_data: expected a JSON object.'
+      );
+    }
+  }
+  if (
+    normalizedDetailData === null ||
+    normalizedDetailData === undefined ||
+    typeof normalizedDetailData !== 'object' ||
+    Array.isArray(normalizedDetailData)
+  ) {
+    throw createServiceError(
+      400,
+      'Invalid autosave mutation receipt detail_data: expected a JSON object.'
+    );
+  }
+  const sanitized: Record<string, unknown> = {
+    ...(normalizedDetailData as Record<string, unknown>),
+  };
+  delete sanitized.committed_revision;
+  const parsedRevision =
+    committedRevisionRaw !== null && committedRevisionRaw !== undefined
+      ? Number(committedRevisionRaw)
+      : null;
+  if (
+    parsedRevision !== null &&
+    Number.isInteger(parsedRevision) &&
+    parsedRevision > 0
+  ) {
+    sanitized.committed_revision = parsedRevision;
+  }
+  return sanitized;
+}
+
 async function createGroupedWorkoutSession(
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   userId: any,
@@ -2078,6 +2310,7 @@ async function createGroupedWorkoutSession(
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   sessionData: any
 ) {
+  assertExerciseWriteBounds(sessionData, 'Workout session');
   const client = await getClient(userId);
   try {
     await client.query('BEGIN');
@@ -2134,6 +2367,10 @@ async function createGroupedWorkoutSession(
       // (source 'Workout Preset', not in EDITABLE_SOURCES).
       exerciseDefinitions =
         exercises !== undefined ? exercises : workoutPreset.exercises || [];
+      assertExerciseWriteBounds(
+        { exercises: exerciseDefinitions },
+        'Workout session'
+      );
 
       if (exercises === undefined) {
         childEntrySource = 'Workout Preset';
@@ -2178,14 +2415,21 @@ async function createGroupedWorkoutSession(
       sessionData.activity_details.length > 0
     ) {
       for (const detail of sessionData.activity_details) {
+        const providerName = detail.provider_name || 'SparkyFitness';
+        const detailType = detail.detail_type || 'wod_score';
         await activityDetailsRepository._createActivityDetailWithClient(
           client,
           {
             exercise_entry_id: null,
             exercise_preset_entry_id: presetEntry.id,
-            provider_name: detail.provider_name || 'SparkyFitness',
-            detail_type: detail.detail_type || 'wod_score',
-            detail_data: detail.detail_data,
+            provider_name: providerName,
+            detail_type: detailType,
+            detail_data: stampAutosaveMutationReceiptDetailData(
+              providerName,
+              detailType,
+              detail.detail_data,
+              presetEntry?.revision
+            ),
             created_by_user_id: actingUserId || userId,
             updated_by_user_id: actingUserId || userId,
           }
@@ -2254,6 +2498,7 @@ async function updateGroupedWorkoutSession(
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   updateData: any
 ) {
+  assertExerciseWriteBounds(updateData, 'Workout session update');
   const client = await getClient(userId);
   try {
     await client.query('BEGIN');
@@ -2519,14 +2764,21 @@ async function updateGroupedWorkoutSession(
       }
       if (updateData.activity_details.length > 0) {
         for (const detail of updateData.activity_details) {
+          const providerName = detail.provider_name || 'SparkyFitness';
+          const detailType = detail.detail_type || 'wod_score';
           await activityDetailsRepository._createActivityDetailWithClient(
             client,
             {
               exercise_entry_id: null,
               exercise_preset_entry_id: presetEntryId,
-              provider_name: detail.provider_name || 'SparkyFitness',
-              detail_type: detail.detail_type || 'wod_score',
-              detail_data: detail.detail_data,
+              provider_name: providerName,
+              detail_type: detailType,
+              detail_data: stampAutosaveMutationReceiptDetailData(
+                providerName,
+                detailType,
+                detail.detail_data,
+                updatedPresetEntry?.revision
+              ),
               created_by_user_id: actingUserId || userId,
               updated_by_user_id: actingUserId || userId,
             }
@@ -2697,6 +2949,7 @@ async function updateExerciseEntriesSnapshot(
       calories_per_hour: exercise.calories_per_hour,
       modality: exercise.modality,
       health_activity_type: exercise.health_activity_type ?? null,
+      load_convention: exercise.load_convention,
     };
     // Update all relevant exercise entries for the authenticated user
     await exerciseRepository.updateExerciseEntriesSnapshot(
@@ -2724,14 +2977,18 @@ async function importExercisesFromJson(
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   authenticatedUserId: any,
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  exercisesArray: any
+  exercisesArray: any,
+  options: { signal?: AbortSignal } = {}
 ) {
   let createdCount = 0;
   let updatedCount = 0;
   let failedCount = 0;
   const failedRows = [];
   const duplicates = [];
+  const imageDeadlineAt = Date.now() + 120_000;
+  assertImportImageLimits(exercisesArray);
   for (const exerciseData of exercisesArray) {
+    if (options.signal?.aborted) break;
     try {
       const exerciseName = exerciseData.name ? exerciseData.name.trim() : null;
       if (!exerciseName) {
@@ -2792,15 +3049,18 @@ async function importExercisesFromJson(
       };
       // Handle images: download and store local paths
       if (exerciseData.images) {
-        const imageUrls = exerciseData.images
-          .split(',')
-          // eslint-disable-next-line @typescript-eslint/no-explicit-any
-          .map((url: any) => url.trim());
+        const imageUrls = exerciseImportImageUrls(exerciseData.images);
         const localImagePaths = [];
         const exerciseFolderName = exerciseName.replace(/[^a-zA-Z0-9]/g, '_');
         for (const imageUrl of imageUrls) {
+          if (options.signal?.aborted || Date.now() >= imageDeadlineAt) break;
           try {
-            const localPath = await downloadImage(imageUrl, exerciseFolderName);
+            const localPath = await downloadImage(
+              imageUrl,
+              exerciseFolderName,
+              'exercises',
+              { deadlineAt: imageDeadlineAt, signal: options.signal }
+            );
             localImagePaths.push(localPath);
           } catch (imgError) {
             log(
@@ -2888,8 +3148,81 @@ export { getExerciseStats };
 export { getExerciseStatsBatch };
 export { getAvailableEquipment };
 export { getAvailableMuscleGroups };
+/**
+ * Postgres unique-violation on the diary entry's primary key: the
+ * client-minted id is already taken, by this user (a repeated create) or by
+ * someone else.
+ */
+function isExerciseEntryIdTaken(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null) return false;
+  const pgError = error as { code?: unknown; constraint?: unknown };
+  return (
+    pgError.code === '23505' && pgError.constraint === 'exercise_entries_pkey'
+  );
+}
+
+/**
+ * Creates a diary exercise entry, or, when the data carries a client-minted
+ * `id` this user has already created, returns that stored entry untouched
+ * (`replayed: true`). A phone that never heard the answer to its first create
+ * (a run saved offline and uploaded later) can send it again without making a
+ * second entry. Without an `id` it behaves exactly like `createExerciseEntry`.
+ */
+async function createOrReplayExerciseEntry(
+  authenticatedUserId: string,
+  actingUserId: string,
+  entryData: CreateExerciseEntryRequest,
+  options: { skipDuplicateCheck?: boolean; entrySource?: string } = {}
+): Promise<{
+  entry: Awaited<ReturnType<typeof createExerciseEntry>>;
+  replayed: boolean;
+}> {
+  const clientEntryId: string | null = entryData.id ?? null;
+  const findOwn = async () => {
+    if (clientEntryId === null) return null;
+    const existing = await exerciseEntryDb.getExerciseEntryById(
+      clientEntryId,
+      authenticatedUserId
+    );
+    return existing && existing.user_id === authenticatedUserId
+      ? existing
+      : null;
+  };
+  const stored = await findOwn();
+  if (stored) return { entry: stored, replayed: true };
+  // An entry tied to a workout plan assignment is merged into the one already
+  // logged for that assignment and date, which would overwrite another entry
+  // and never store this id, so a repeat could not be recognised.
+  if (clientEntryId !== null && entryData.workout_plan_assignment_id) {
+    throw createServiceError(
+      400,
+      'An entry with its own id cannot be tied to a workout plan assignment.'
+    );
+  }
+  try {
+    const entry = await createExerciseEntry(
+      authenticatedUserId,
+      actingUserId,
+      entryData,
+      options
+    );
+    return { entry, replayed: false };
+  } catch (error) {
+    if (clientEntryId === null || !isExerciseEntryIdTaken(error)) throw error;
+    // Taken between the lookup and the insert: this user's own copy (two
+    // copies of one create racing) or somebody else's, which row-level
+    // security hides from the lookup.
+    const racing = await findOwn();
+    if (racing) return { entry: racing, replayed: true };
+    throw createServiceError(
+      409,
+      'A diary entry with this id cannot be created.'
+    );
+  }
+}
 export { createExercise };
 export { createExerciseEntry };
+export { createOrReplayExerciseEntry };
 export { getExerciseEntryById };
 export { updateExerciseEntry };
 export { deleteExerciseEntry };
@@ -2930,6 +3263,7 @@ export default {
   getAvailableMuscleGroups,
   createExercise,
   createExerciseEntry,
+  createOrReplayExerciseEntry,
   getExerciseEntryById,
   updateExerciseEntry,
   deleteExerciseEntry,

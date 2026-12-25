@@ -26,7 +26,12 @@ import CalendarSheet, {
   type CalendarSheetRef,
 } from '../components/CalendarSheet';
 import TimeSheet, { type TimeSheetRef } from '../components/TimeSheet';
-import { toHourMinute, energyFromKcal } from '@workspace/shared';
+import {
+  computeFoodNutritionDelta,
+  toHourMinute,
+  energyFromKcal,
+} from '@workspace/shared';
+import LiveDailyTotalsStrip from '../components/LiveDailyTotalsStrip';
 import { formatTimeLabel } from '../utils/entryTimeDisplay';
 import { usableFoodImages } from '../utils/foodImages';
 import NutritionMacroCard from '../components/NutritionMacroCard';
@@ -124,7 +129,9 @@ const EditLoggedMealScreen: React.FC<EditLoggedMealScreenProps> = ({
   const isMealImagePending = isSettingMealImage || isClearingMealImage;
   const { mealTypes } = useMealTypes();
   const { preferences } = usePreferences();
-  const showNetCarbs = preferences?.show_net_carbs === true;
+  const showNetCarbs =
+    preferences?.show_net_carbs === true ||
+    preferences?.carb_display_basis === 'excluding_fiber';
 
   const [name, setName] = useState<string | null>(null);
   // null means "untouched", matching the other fields on this screen.
@@ -181,10 +188,13 @@ const EditLoggedMealScreen: React.FC<EditLoggedMealScreenProps> = ({
           selection.ingredientIndex >= 0 &&
           selection.ingredientIndex < next.length
         ) {
-          next[selection.ingredientIndex] = ingredient;
+          next[selection.ingredientIndex] = {
+            ...ingredient,
+            food_entry_id: current[selection.ingredientIndex]?.food_entry_id,
+          };
           return next;
         }
-        next.push(ingredient);
+        next.push({ ...ingredient, food_entry_id: null });
         return next;
       });
       setFoodsTouched(true);
@@ -480,6 +490,30 @@ const EditLoggedMealScreen: React.FC<EditLoggedMealScreenProps> = ({
   return (
     <View className="flex-1 bg-background">
       {header}
+      {effectiveDate && (
+        <LiveDailyTotalsStrip
+          date={effectiveDate}
+          delta={computeFoodNutritionDelta(
+            {
+              calories: scaledCalories,
+              protein: scaledProtein,
+              carbs: scaledCarbs,
+              fat: scaledFat,
+              fiber: scaledFiber ?? 0,
+            },
+            effectiveDate === initialDate
+              ? {
+                  calories: meal.calories,
+                  protein: meal.protein,
+                  carbs: meal.carbs,
+                  fat: meal.fat,
+                  fiber: meal.dietary_fiber ?? 0,
+                }
+              : null
+          )}
+          showNetCarbs={showNetCarbs}
+        />
+      )}
 
       <ScrollView
         className="flex-1"

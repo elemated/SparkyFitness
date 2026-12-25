@@ -80,17 +80,22 @@ export function generateReportsNutrientsDefaultLayouts(
   const hasAlcohol = widgetKeys.includes(WIDGET_KEY_ALCOHOL);
   const hasHydration = widgetKeys.includes(WIDGET_KEY_HYDRATION);
   const hasSummary = widgetKeys.includes(WIDGET_KEY_SUMMARY);
+  const customReportKeys = widgetKeys.filter((k) =>
+    k.startsWith('custom-report:')
+  );
   const nutrientKeys = widgetKeys.filter(
     (k) =>
       k !== WIDGET_KEY_ALCOHOL &&
       k !== WIDGET_KEY_HYDRATION &&
-      k !== WIDGET_KEY_SUMMARY
+      k !== WIDGET_KEY_SUMMARY &&
+      !k.startsWith('custom-report:')
   );
 
   const ALCOHOL_H = 6;
   const HYDRATION_H = 9;
   const SUMMARY_H = 14;
   const NUTRIENT_H = 8;
+  const CUSTOM_REPORT_H = 12;
 
   const buildBreakpoint = (
     cols: number,
@@ -153,6 +158,21 @@ export function generateReportsNutrientsDefaultLayouts(
       });
     });
 
+    const nutrientRows = Math.ceil(nutrientKeys.length / nutrientPerRow);
+    let curY = y + nutrientRows * NUTRIENT_H;
+    for (const key of customReportKeys) {
+      items.push({
+        i: key,
+        x: 0,
+        y: curY,
+        w: cols,
+        h: CUSTOM_REPORT_H,
+        minW: 2,
+        minH: 6,
+      });
+      curY += CUSTOM_REPORT_H;
+    }
+
     return items;
   };
 
@@ -175,7 +195,7 @@ interface SingleNutrientChartProps {
   chart: NutrientChartItem;
   chartData: WithTimestamp<NutritionData>[];
   yAxisDomain?: [number, number] | [number, string] | null;
-  average: number;
+  average: number | null;
   supplementAverage: number;
   customNutrients: UserCustomNutrient[];
   formatDateInUserTimezone: (date: Date | string, formatStr?: string) => string;
@@ -199,14 +219,16 @@ function renderNutrientChart({
   t,
 }: SingleNutrientChartProps) {
   const supplementShare =
-    average > 0 ? Math.round((supplementAverage / average) * 100) : 0;
+    average != null && average > 0
+      ? Math.round((supplementAverage / average) * 100)
+      : 0;
   const showSupplementShare = supplementAverage > 0;
 
   const formatAvg = (value: number) =>
     chart.key === 'calories'
       ? Math.round(value).toString()
       : formatNutrientValue(chart.key, value, customNutrients);
-  const formattedAverage = formatAvg(average);
+  const formattedAverage = average == null ? '—' : formatAvg(average);
 
   return (
     <ZoomableChart title={`${chart.label} (${chart.unit})`}>
@@ -333,6 +355,7 @@ function renderNutrientChart({
 }
 
 export interface UseNutritionChartWidgetsArgs {
+  includedDates?: ReadonlySet<string>;
   startDate: string;
   endDate: string;
   userId?: string | null;
@@ -356,6 +379,7 @@ export function useNutritionChartWidgets({
   startDate,
   endDate,
   userId,
+  includedDates,
   nutritionData = EMPTY_NUTRITION_DATA,
   customNutrients = EMPTY_CUSTOM_NUTRIENTS,
   goals,
@@ -527,6 +551,7 @@ export function useNutritionChartWidgets({
       icon: TrendingUp,
       render: () => (
         <NutritionPeriodSummary
+          includedDates={includedDates}
           nutritionData={nutritionData}
           customNutrients={customNutrients}
           goals={goals}
@@ -538,9 +563,14 @@ export function useNutritionChartWidgets({
     const nutrientWidgets: Widget[] = allNutritionCharts.map((chart) => {
       const chartData = prepareChartData(effectiveNutritionData, chart.key);
       const yAxisDomain = getYAxisDomain(chartData, chart.key);
-      const average = calculateAverage(chartData, chart.key);
+      const eligible = chartData.filter(
+        (point) => !includedDates || includedDates.has(point.date)
+      );
+      const average = eligible.length
+        ? calculateAverage(eligible, chart.key)
+        : null;
       const supplementAverage = calculateAverage(
-        chartData,
+        eligible,
         `supplement_${chart.key}`
       );
 
@@ -575,6 +605,7 @@ export function useNutritionChartWidgets({
     customNutrients,
     goals,
     calorieBalanceByDate,
+    includedDates,
     allNutritionCharts,
     prepareChartData,
     effectiveNutritionData,

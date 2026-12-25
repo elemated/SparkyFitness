@@ -1,3 +1,4 @@
+import type { ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { DateRangePickerWithPresets } from '@/components/ui/DateRangeWithPresets';
 import { Button } from '@/components/ui/button';
@@ -12,6 +13,7 @@ import {
   HeartPulse,
   Heart,
   GitCompareArrows,
+  SlidersHorizontal,
   type LucideIcon,
 } from 'lucide-react';
 import { filterByFeature, type FeatureKey } from '@workspace/shared';
@@ -26,6 +28,10 @@ interface ReportsControlsProps {
   activeTab: string;
   onTabChange: (tab: string) => void;
   showDateRange: boolean;
+  /** First day on record; offers the "All time" range when set. */
+  allTimeStart?: string | null;
+  /** Shown under the date range, beside the report pills. */
+  action?: ReactNode;
 }
 
 const ReportsControls = ({
@@ -36,6 +42,8 @@ const ReportsControls = ({
   activeTab,
   onTabChange,
   showDateRange,
+  allTimeStart,
+  action,
 }: ReportsControlsProps) => {
   const { t } = useTranslation();
   const { isShown } = useWebFeatures();
@@ -67,6 +75,7 @@ const ReportsControls = ({
       id: 'fasting',
       label: t('reports.fasting.insightsTab', 'Fasting'),
       icon: TrendingUp,
+      feature: 'fasting',
     },
     {
       id: 'oral-care',
@@ -99,11 +108,17 @@ const ReportsControls = ({
       id: 'symptoms-reports',
       label: t('reports.symptomsTab', 'Symptoms'),
       icon: HeartPulse,
+      feature: 'symptoms',
     },
     {
       id: 'table',
       label: t('reports.tableTab', 'Table'),
       icon: TableIcon,
+    },
+    {
+      id: 'custom',
+      label: t('reports.customTab', 'Custom'),
+      icon: SlidersHorizontal,
     },
     {
       id: 'compare',
@@ -138,19 +153,23 @@ const ReportsControls = ({
         })}
       </div>
 
-      {showDateRange && (
+      {(showDateRange || action) && (
         <>
           {/* Vertical Divider (Desktop Only) */}
           <div className="hidden lg:block w-px h-6 bg-border" />
 
-          {/* Secondary Filter: Date Picker */}
-          <div className="shrink-0">
-            <DateRangePickerWithPresets
-              startDate={startDate}
-              endDate={endDate}
-              onStartDateChange={onStartDateChange}
-              onEndDateChange={onEndDateChange}
-            />
+          <div className="shrink-0 flex flex-col items-center lg:items-end gap-2">
+            {/* Secondary Filter: Date Picker */}
+            {showDateRange && (
+              <DateRangePickerWithPresets
+                startDate={startDate}
+                endDate={endDate}
+                onStartDateChange={onStartDateChange}
+                onEndDateChange={onEndDateChange}
+                allTimeStart={allTimeStart}
+              />
+            )}
+            {action}
           </div>
         </>
       )}

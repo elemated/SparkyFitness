@@ -1,4 +1,5 @@
 import { useEffect, useMemo } from 'react';
+import { useVariationSuggestions } from './useVariationSuggestions';
 import {
   NO_ADAPTIVE_ADJUSTMENT,
   adaptiveAdjustmentForProgression,
@@ -111,6 +112,7 @@ export function useLiveAdaptive(
   const coachingSignals = useActiveWorkoutStore((s) => s.coachingSignals);
   const declinedAdaptive = useActiveWorkoutStore((s) => s.declinedAdaptive);
   const workoutFormat = useActiveWorkoutStore((s) => s.workoutFormat);
+  const exerciseConfigs = useActiveWorkoutStore((s) => s.exerciseConfigs);
   const adaptiveDeclined = declinedAdaptive[String(exercise.id)] === true;
   const adaptiveAdjustment = useMemo(
     () =>
@@ -119,14 +121,24 @@ export function useLiveAdaptive(
             liveAdaptiveAdjustment(exercise, {
               coachingSignals,
               workoutFormat,
+              exerciseConfigs,
             }),
             progression
           )
         : NO_ADAPTIVE_ADJUSTMENT,
-    [enabled, progression, exercise, coachingSignals, workoutFormat]
+    [
+      enabled,
+      progression,
+      exercise,
+      coachingSignals,
+      workoutFormat,
+      exerciseConfigs,
+    ]
   );
+  const { enabled: variationsEnabled } = useVariationSuggestions();
   const suggestVariation =
     enabled &&
+    variationsEnabled &&
     (workoutFormat ?? 'standard') === 'standard' &&
     exercise.exercise_id != null &&
     shouldSuggestVariation(

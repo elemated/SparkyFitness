@@ -47,7 +47,11 @@ import {
 } from '../../utils/concurrency';
 import { getErrorMessage } from '../../utils/errors';
 import { loadHealthPreference } from './preferences';
-import { collectSessionTelemetry, sessionCacheKey } from './workoutTelemetry';
+import {
+  collectSessionTelemetry,
+  embeddedRouteDistanceMeters,
+  sessionCacheKey,
+} from './workoutTelemetry';
 import {
   deriveActiveCalories,
   keepMostDetailedSleep,
@@ -62,10 +66,10 @@ export { sessionCacheKey };
 /**
  * Enrichment runs two very different costs per session, so they get two limits.
  *
- * The four calorie/basal/distance aggregates return a single scalar each — cheap to
- * carry over the bridge. Throttling those as hard as telemetry is what would
- * push a large workout library toward the 60s per-metric timeout, so they run
- * at the wider limit.
+ * The scalar calorie/basal/distance/step/elevation/floors aggregates return a
+ * single scalar each — cheap to carry over the bridge. Throttling those as hard
+ * as telemetry is what would push a large workout library toward the 60s
+ * per-metric timeout, so they run at the wider limit.
  *
  * Telemetry (route plus up to five sample series) returns large arrays that are
  * deserialized, flat-mapped and sorted on the JS thread — that is the burst
@@ -111,13 +115,33 @@ const uniquePermissionRequests = (
   );
 
 /**
+ * Returns the read/write health permissions currently granted in Health Connect.
+ */
+export const getGrantedHealthPermissions = async (): Promise<
+  PermissionRequest[]
+> => {
+  const grantedPermissions = (await getGrantedPermissions()) as {
+    accessType?: string;
+    recordType?: string;
+  }[];
+  return grantedPermissions.filter(
+    (permission): permission is PermissionRequest =>
+      (permission.accessType === 'read' || permission.accessType === 'write') &&
+      typeof permission.recordType === 'string'
+  );
+};
+
+/**
  * Requests the permissions and returns the requested ones that came back
  * granted. The person can decline some, and an older Health Connect can't
  * grant record types it doesn't support, so callers that request many at once
  * use this to keep what was granted.
  */
 export const requestGrantedHealthPermissions = async (
-  permissionsToRequest: PermissionRequest[]
+  permissionsToRequest: PermissionRequest[],
+  // iOS-only: the medication toggle must fail when its per-object grant fails.
+  // Android has no medication record type, so the flag is unused here.
+  _options?: { requireMedicationGrant?: boolean }
 ): Promise<PermissionRequest[]> => {
   const uniquePermissions = uniquePermissionRequests(permissionsToRequest);
   // Cast to library's Permission type - our PermissionRequest interface is compatible
@@ -134,7 +158,10 @@ export const requestGrantedHealthPermissions = async (
 };
 
 export const requestHealthPermissions = async (
-  permissionsToRequest: PermissionRequest[]
+  permissionsToRequest: PermissionRequest[],
+  // iOS-only: the medication toggle must fail when its per-object grant fails.
+  // Android has no medication record type, so the flag is unused here.
+  _options?: { requireMedicationGrant?: boolean }
 ): Promise<boolean> => {
   try {
     const uniquePermissions = uniquePermissionRequests(permissionsToRequest);
@@ -1514,6 +1541,71 @@ export const getAggregatedStepsByDate = (
     (result) => result.records
   );
 
+/** Steps of one minute that starts at `t` (ISO instant). */
+export interface MinuteSteps {
+  t: string;
+  steps: number;
+}
+
+/** One aggregate call covers at most a day, so a call holds at most 1,440 buckets. */
+const STEPS_PER_MINUTE_CHUNK_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * Steps per minute over [startDate, endDate), from Health Connect's own
+ * aggregation in one-minute slices, a day per call. The aggregate applies the
+ * same source priority as the Health Connect app, so a phone and a watch
+ * walking together are counted once. Minutes with no steps are left out.
+ *
+ * A failed day stops the read and comes back as `{ records, error }`, so the
+ * caller does not send a window with a hole in it.
+ */
+export const getStepsPerMinuteDetailed = async (
+  startDate: Date,
+  endDate: Date
+): Promise<{ records: MinuteSteps[]; error?: string }> => {
+  type MinuteBucket = { result: unknown; startTime: string };
+  const end = Math.min(endDate.getTime(), Date.now());
+  const records: MinuteSteps[] = [];
+  for (
+    let from = startDate.getTime();
+    from < end;
+    from += STEPS_PER_MINUTE_CHUNK_MS
+  ) {
+    const to = Math.min(from + STEPS_PER_MINUTE_CHUNK_MS, end);
+    try {
+      const buckets = (await withClientRecovery(() =>
+        aggregateGroupByDuration({
+          recordType: 'Steps',
+          timeRangeFilter: {
+            operator: 'between',
+            startTime: new Date(from).toISOString(),
+            endTime: new Date(to).toISOString(),
+          },
+          timeRangeSlicer: { duration: 'MINUTES', length: 1 },
+        })
+      )) as unknown as MinuteBucket[];
+      for (const bucket of buckets) {
+        const steps =
+          (bucket.result as { COUNT_TOTAL?: number } | null)?.COUNT_TOTAL ?? 0;
+        const ms = Date.parse(bucket.startTime);
+        if (!Number.isFinite(ms) || !(steps > 0)) continue;
+        records.push({
+          t: new Date(ms).toISOString(),
+          steps: Math.round(steps),
+        });
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      addLog(
+        `[HealthConnectService] Steps per minute aggregation failed: ${message}`,
+        'WARNING'
+      );
+      return { records, error: message };
+    }
+  }
+  return { records };
+};
+
 const getNativeActiveCaloriesByDateDetailed = (
   startDate: Date,
   endDate: Date
@@ -1843,13 +1935,33 @@ const extractSessionCaloriePair = (
 });
 
 /**
- * Distance is plausible unless the session is long enough that a real workout
- * would have covered more than a token amount.
+ * Validates resting (basal) calories before attaching them as
+ * `telemetry.resting_calories`. Android Health Connect returns 0.0 for empty
+ * ranges and can synthesize implausibly high basal totals when no BMR records
+ * exist (#2382), so only positive values within the resting-rate cap qualify.
+ */
+const plausibleRestingCalories = (
+  basal: number | undefined,
+  durationMs: number
+): number | undefined => {
+  if (typeof basal !== 'number' || !Number.isFinite(basal) || basal <= 0) {
+    return undefined;
+  }
+  const basalCap = (durationMs / 60_000) * CALORIE_BMR_KCAL_PER_MIN_CAP;
+  return basal <= basalCap ? basal : undefined;
+};
+
+/**
+ * Distance is plausible when positive and finite, unless the session is long
+ * enough that a real workout would have covered more than a token amount.
+ * Rejects 0 because the Android bridge returns 0.0 when no Distance record
+ * exists for the window.
  */
 export const isPlausibleSessionDistance = (
   meters: number,
   durationMs: number
 ): boolean => {
+  if (!Number.isFinite(meters) || meters <= 0) return false;
   if (durationMs <= MIN_DURATION_FOR_DISTANCE_CHECK_MS) return true;
   return meters >= MIN_DISTANCE_FOR_LONG_SESSION_M;
 };
@@ -1944,7 +2056,8 @@ export const keepMostDetailedSleepSessions = (
         start: w.startMs,
         end: w.endMs,
         detail: {
-          stageKinds: new Set(kinds).size,
+          // As the shared rule: unstaged sleep is not a kind of staging.
+          stageKinds: new Set(kinds.filter((kind) => kind !== 'asleep')).size,
           measures: 0,
           segments: kinds.length,
           durationSeconds: (w.endMs - w.startMs) / 1000,
@@ -2314,6 +2427,8 @@ export const enrichExerciseSessions = async (
         basalCaloriesResult,
         distanceResult,
         stepsResult,
+        elevationGainedResult,
+        floorsClimbedResult,
       ] = await Promise.allSettled([
         aggregateRecord({
           recordType: 'ActiveCaloriesBurned',
@@ -2344,6 +2459,16 @@ export const enrichExerciseSessions = async (
               dataOriginFilter,
             })
           : Promise.resolve(null),
+        aggregateRecord({
+          recordType: 'ElevationGained',
+          timeRangeFilter,
+          dataOriginFilter,
+        }),
+        aggregateRecord({
+          recordType: 'FloorsClimbed',
+          timeRangeFilter,
+          dataOriginFilter,
+        }),
       ]);
 
       // Only attach enriched values when an aggregate call succeeded and returned
@@ -2434,11 +2559,49 @@ export const enrichExerciseSessions = async (
         }
       }
 
+      // Cheap scalar telemetry aggregates (matching HealthKit parity: resting
+      // calories, elevation gain, and floors climbed) are gathered regardless
+      // of the per-session sample telemetry budget.
+      const sessionTelemetry: Record<string, unknown> = {};
+      const restingCalories = plausibleRestingCalories(
+        basalCalories,
+        durationMs
+      );
+      if (restingCalories != null) {
+        sessionTelemetry.resting_calories = restingCalories;
+      }
+      if (elevationGainedResult.status === 'fulfilled') {
+        const elevationMeters = (
+          elevationGainedResult.value as {
+            ELEVATION_GAINED_TOTAL?: { inMeters?: number };
+          }
+        )?.ELEVATION_GAINED_TOTAL?.inMeters;
+        if (
+          typeof elevationMeters === 'number' &&
+          Number.isFinite(elevationMeters) &&
+          elevationMeters > 0
+        ) {
+          sessionTelemetry.elevation_gain_meters = elevationMeters;
+        }
+      }
+      if (floorsClimbedResult.status === 'fulfilled') {
+        const floors = (
+          floorsClimbedResult.value as { FLOORS_CLIMBED_TOTAL?: number }
+        )?.FLOORS_CLIMBED_TOTAL;
+        if (
+          typeof floors === 'number' &&
+          Number.isFinite(floors) &&
+          floors > 0
+        ) {
+          sessionTelemetry.floors_climbed = Math.round(floors);
+        }
+      }
+
       // Route + series collection. Interactive only when a user is present:
       // reading a route can prompt for per-session consent, which a headless
       // background task cannot present. Sessions skipped here are re-sent with
-      // telemetry on a later interactive sync (while they remain inside the 6h
-      // overlap window) and upserted in place server-side.
+      // telemetry on a later interactive sync (while they remain inside the
+      // foreground range) and upserted in place server-side.
       if (telemetryAllowed.has(record)) {
         const bundle = await limitTelemetry(() =>
           collectSessionTelemetry(rec, {
@@ -2448,10 +2611,21 @@ export const enrichExerciseSessions = async (
         if (bundle.gps_points) enrichedFields.gps_points = bundle.gps_points;
         if (bundle.hr_samples) enrichedFields.hr_samples = bundle.hr_samples;
         if (bundle.laps) enrichedFields.laps = bundle.laps;
+        if (bundle.incompleteSeries && bundle.incompleteSeries.length > 0) {
+          enrichedFields.incomplete_series = bundle.incompleteSeries;
+        }
+        // Fallback to outlier-filtered GPS Haversine distance ONLY when Health
+        // Connect Distance is absent or rejected by plausibility checks; never
+        // override a plausible Health Connect Distance aggregate.
+        if (
+          enrichedFields.distance == null &&
+          bundle.routeDistanceMeters != null &&
+          isPlausibleSessionDistance(bundle.routeDistanceMeters, durationMs)
+        ) {
+          enrichedFields.distance = { inMeters: bundle.routeDistanceMeters };
+        }
         if (bundle.telemetry) {
-          const telemetry: Record<string, unknown> = { ...bundle.telemetry };
-          if (kcal != null) telemetry.active_calories = kcal;
-          enrichedFields.telemetry = telemetry;
+          Object.assign(sessionTelemetry, bundle.telemetry);
         }
         // Recorded when the session has telemetry, or when an empty session has
         // aged past the grace period (so manual/summary-only workouts are not
@@ -2473,6 +2647,25 @@ export const enrichExerciseSessions = async (
         if (ctx.interactive && !bundle.incomplete && canCache) {
           ctx.stageCollected(sessionCacheKey(record));
         }
+      }
+
+      // Even when telemetry collection was skipped (cached session or budget
+      // cap), an embedded `exerciseRoute` is already in memory on the session
+      // record — derive fallback distance at zero native cost so re-syncs keep
+      // the same distance when HC has no plausible Distance aggregate.
+      if (enrichedFields.distance == null) {
+        const embeddedDistance = embeddedRouteDistanceMeters(rec);
+        if (
+          embeddedDistance != null &&
+          isPlausibleSessionDistance(embeddedDistance, durationMs)
+        ) {
+          enrichedFields.distance = { inMeters: embeddedDistance };
+        }
+      }
+
+      if (Object.keys(sessionTelemetry).length > 0) {
+        if (kcal != null) sessionTelemetry.active_calories = kcal;
+        enrichedFields.telemetry = sessionTelemetry;
       }
 
       return Object.keys(enrichedFields).length > 0

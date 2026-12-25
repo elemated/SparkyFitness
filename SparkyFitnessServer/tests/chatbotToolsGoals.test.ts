@@ -1,9 +1,11 @@
+import type { z } from 'zod';
 import { vi, beforeEach, describe, expect, it } from 'vitest';
 import { todayInZone } from '@workspace/shared';
 import { buildGoalTools } from '../ai/tools/goalTools.js';
 import goalService from '../services/goalService.js';
 import goalRepository from '../models/goalRepository.js';
 import nutrientGoalPreferenceService from '../services/nutrientGoalPreferenceService.js';
+import customNutrientService from '../services/customNutrientService.js';
 import onboardingService from '../services/onboardingService.js';
 import preferenceService from '../services/preferenceService.js';
 import { actorUserIdFor } from '../db/poolManager.js';
@@ -28,7 +30,12 @@ vi.mock('../models/goalRepository', () => ({
 vi.mock('../services/nutrientGoalPreferenceService', () => ({
   default: {
     getEffectiveGoalTypes: vi.fn(),
+    validateGoalPreferenceChanges: vi.fn(),
+    setGoalPreferences: vi.fn(),
   },
+}));
+vi.mock('../services/customNutrientService', () => ({
+  default: { getCustomNutrients: vi.fn() },
 }));
 vi.mock('../services/onboardingService', () => ({
   default: { setTargetWeight: vi.fn() },
@@ -54,6 +61,14 @@ beforeEach(() => {
   vi.mocked(
     nutrientGoalPreferenceService.getEffectiveGoalTypes
   ).mockResolvedValue({});
+  vi.mocked(nutrientGoalPreferenceService.setGoalPreferences).mockReset();
+  vi.mocked(
+    nutrientGoalPreferenceService.validateGoalPreferenceChanges
+  ).mockReset();
+  vi.mocked(goalService.manageGoalTimeline).mockReset();
+  vi.mocked(customNutrientService.getCustomNutrients).mockResolvedValue(
+    ['Iodine', 'Magnesium', 'Omega3', 'Zinc'].map((name) => ({ name })) as never
+  );
   vi.mocked(actorUserIdFor).mockImplementation((id: string) => id);
   vi.mocked(preferenceService.getUserPreferences).mockResolvedValue({
     default_weight_unit: 'kg',
@@ -62,71 +77,6 @@ beforeEach(() => {
 });
 
 describe('sparky_manage_goals', () => {
-  it('get_goals renders the goals for an explicit date', async () => {
-    vi.mocked(goalService.getUserGoals).mockResolvedValue({
-      calories: 2100,
-      protein: 160,
-      carbs: 240,
-      fat: 70,
-      water_goal_ml: 2200,
-      saturated_fat: 20,
-    });
-
-    const result = await tools.sparky_manage_goals.execute!(
-      { action: 'get_goals', target_date: '2026-06-01' },
-      opts
-    );
-
-    expect(result).toBe(
-      '### Goals for 2026-06-01\n\n' +
-        '- **Calories:** 2100 kcal\n' +
-        '- **Protein:** 160g\n' +
-        '- **Carbs:** 240g\n' +
-        '- **Fat:** 70g\n' +
-        '- **Water:** 2200ml\n' +
-        '- **Saturated fat:** 20g\n'
-    );
-    expect(goalService.getUserGoals).toHaveBeenCalledWith(
-      'user-1',
-      '2026-06-01',
-      undefined,
-      true
-    );
-  });
-
-  it('get_goals defaults to today (UTC) and prints the date', async () => {
-    vi.useFakeTimers({ toFake: ['Date'] });
-    vi.setSystemTime(new Date('2026-06-01T12:00:00Z'));
-    vi.mocked(goalService.getUserGoals).mockResolvedValue({
-      calories: 2000,
-      protein: 150,
-      carbs: 250,
-      fat: 67,
-      water_goal_ml: 1920,
-    });
-
-    const result = await tools.sparky_manage_goals.execute!(
-      { action: 'get_goals' },
-      opts
-    );
-
-    expect(result).toBe(
-      '### Goals for 2026-06-01 (today)\n\n' +
-        '- **Calories:** 2000 kcal\n' +
-        '- **Protein:** 150g\n' +
-        '- **Carbs:** 250g\n' +
-        '- **Fat:** 67g\n' +
-        '- **Water:** 1920ml\n'
-    );
-    expect(goalService.getUserGoals).toHaveBeenCalledWith(
-      'user-1',
-      '2026-06-01',
-      undefined,
-      true
-    );
-    vi.useRealTimers();
-  });
-
   it('set_goals applies MCP defaults for omitted fields and cascades', async () => {
     vi.mocked(goalService.manageGoalTimeline).mockResolvedValue({
       message: 'ok',
@@ -169,64 +119,21 @@ describe('sparky_manage_goals', () => {
     });
   });
 
-  it('get_goals lists steps, micronutrient and custom goals that are set', async () => {
-    vi.mocked(goalService.getUserGoals).mockResolvedValue({
-      calories: 2000,
-      target_steps: 8000,
-      saturated_fat: 20,
-      polyunsaturated_fat: 10,
-      monounsaturated_fat: 25,
-      trans_fat: 1,
-      cholesterol: 300,
-      sodium: 2300,
-      potassium: 0,
-      dietary_fiber: 30,
-      sugars: 50,
-      vitamin_a: 900,
-      vitamin_c: 90,
-      calcium: 1000,
-      iron: null,
-      custom_nutrients: { Omega3: 1.6666666666666667, Zinc: null },
-    });
-    const result = await tools.sparky_manage_goals.execute!(
-      { action: 'get_goals', target_date: '2026-06-01' },
-      opts
-    );
-    expect(result).toBe(
-      '### Goals for 2026-06-01\n\n' +
-        '- **Calories:** 2000 kcal\n' +
-        '- **Steps:** 8000\n' +
-        '- **Saturated fat:** 20g\n' +
-        '- **Polyunsaturated fat:** 10g\n' +
-        '- **Monounsaturated fat:** 25g\n' +
-        '- **Trans fat:** 1g\n' +
-        '- **Cholesterol:** 300 mg\n' +
-        '- **Sodium:** 2300 mg\n' +
-        '- **Fiber:** 30g\n' +
-        '- **Sugars:** 50g\n' +
-        '- **Vitamin A:** 900 µg\n' +
-        '- **Vitamin C:** 90 mg\n' +
-        '- **Calcium:** 1000 mg\n' +
-        '- **Omega3:** 1.7\n'
-    );
-  });
-
-  it('get_goals leaves out a steps goal of 0', async () => {
-    vi.mocked(goalService.getUserGoals).mockResolvedValue({
-      calories: 2000,
-      target_steps: 0,
-    });
-    const result = await tools.sparky_manage_goals.execute!(
-      { action: 'get_goals', target_date: '2026-06-01' },
-      opts
-    );
-    expect(result).toBe(
-      '### Goals for 2026-06-01\n\n- **Calories:** 2000 kcal\n'
-    );
-  });
-
   // The cascade deletes the goals in the next six months before inserting the
   // new row, so a steps goal that is not passed on ends up empty.
+  it('set_goals reports the stored old and new values', async () => {
+    vi.mocked(goalService.getUserGoals)
+      .mockResolvedValueOnce({ protein: 192.5 } as never)
+      .mockResolvedValue({ protein: 150 } as never);
+    const result = await tools.sparky_manage_goals.execute!(
+      { action: 'set_goals', start_date: '2026-06-15', protein: 100 },
+      {} as never
+    );
+    expect(result).toBe(
+      '✅ Goals set successfully starting from 2026-06-15. Changed: Protein 192.5 g → 150 g.'
+    );
+  });
+
   it('set_goals keeps the steps goal', async () => {
     vi.mocked(goalService.manageGoalTimeline).mockResolvedValue({
       message: 'ok',
@@ -394,6 +301,29 @@ describe('sparky_manage_goals', () => {
     );
   });
 
+  it('set_goals persists an added_sugars ceiling and keeps the stored one when omitted', async () => {
+    vi.mocked(goalService.manageGoalTimeline).mockResolvedValue({
+      message: 'ok',
+    });
+    vi.mocked(goalService.getUserGoals).mockResolvedValue({
+      calories: 2000,
+      added_sugars: 25,
+    });
+
+    await tools.sparky_manage_goals.execute!(
+      { action: 'set_goals', start_date: '2026-06-15', added_sugars: 30 },
+      opts
+    );
+    await tools.sparky_manage_goals.execute!(
+      { action: 'set_goals', start_date: '2026-06-16', calories: 1900 },
+      opts
+    );
+
+    const calls = vi.mocked(goalService.manageGoalTimeline).mock.calls;
+    expect(calls[0][1]).toMatchObject({ p_added_sugars: 30 });
+    expect(calls[1][1]).toMatchObject({ p_added_sugars: 25 });
+  });
+
   it('infers set_goals when action is omitted and only caffeine_mg or alcohol_g is sent', async () => {
     vi.mocked(goalService.manageGoalTimeline).mockResolvedValue({
       message: 'ok',
@@ -428,92 +358,6 @@ describe('sparky_manage_goals', () => {
     expect(goalService.manageGoalTimeline).toHaveBeenCalledWith(
       'user-1',
       expect.objectContaining({ p_alcohol_g: 20 })
-    );
-  });
-
-  it('get_goals renders caffeine_mg and alcohol_g when set', async () => {
-    vi.mocked(goalService.getUserGoals).mockResolvedValue({
-      calories: 2000,
-      protein: 150,
-      carbs: 250,
-      fat: 67,
-      water_goal_ml: 2000,
-      caffeine_mg: 300,
-      alcohol_g: 20,
-    });
-
-    const result = await tools.sparky_manage_goals.execute!(
-      { action: 'get_goals', target_date: '2026-06-01' },
-      opts
-    );
-
-    expect(result).toContain('- **Caffeine:** 300 mg\n');
-    expect(result).toContain('- **Alcohol:** 20 g\n');
-  });
-
-  it('get_goals says how calorie cycling changed the day', async () => {
-    vi.mocked(goalService.getUserGoals).mockResolvedValue({
-      calories: 2161,
-      calorie_cycling: {
-        status: 'active',
-        baseTarget: 2000,
-        target: 2161,
-        delta: 161,
-        dayType: 'high',
-        floor: 1500,
-        clampedToFloor: false,
-      },
-    });
-    const high = await tools.sparky_manage_goals.execute!(
-      { action: 'get_goals', target_date: '2026-06-01' },
-      opts
-    );
-    expect(high).toBe(
-      '### Goals for 2026-06-01\n\n' +
-        '- **Calories:** 2161 kcal\n' +
-        '- **Calorie cycling:** high day (+161 kcal on a 2000 kcal base)\n'
-    );
-
-    vi.mocked(goalService.getUserGoals).mockResolvedValue({
-      calories: 1500,
-      calorie_cycling: {
-        status: 'active',
-        baseTarget: 1800,
-        target: 1500,
-        delta: -300,
-        dayType: 'low',
-        floor: 1500,
-        clampedToFloor: true,
-      },
-    });
-    expect(
-      await tools.sparky_manage_goals.execute!(
-        { action: 'get_goals', target_date: '2026-06-01' },
-        opts
-      )
-    ).toContain(
-      '- **Calorie cycling:** low day (-300 kcal on a 1800 kcal base, held at the safety floor)\n'
-    );
-
-    vi.mocked(goalService.getUserGoals).mockResolvedValue({
-      calories: 2000,
-      calorie_cycling: {
-        status: 'paused_weekly_plan',
-        baseTarget: 2000,
-        target: 2000,
-        delta: 0,
-        dayType: 'even',
-        floor: 1500,
-        clampedToFloor: false,
-      },
-    });
-    expect(
-      await tools.sparky_manage_goals.execute!(
-        { action: 'get_goals', target_date: '2026-06-01' },
-        opts
-      )
-    ).toContain(
-      '- **Calorie cycling:** paused, because a weekly goal plan sets this day\n'
     );
   });
 
@@ -556,7 +400,7 @@ describe('sparky_manage_goals', () => {
   it('rejects stray keys (strict per-action schema)', async () => {
     const result = await tools.sparky_manage_goals.execute!(
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      { action: 'get_goals', foo: 1 } as any,
+      { action: 'set_goals', foo: 1 } as never,
       opts
     );
 
@@ -710,10 +554,12 @@ describe('sparky_manage_goals', () => {
   });
 
   it('returns DB_ERROR when the service throws', async () => {
-    vi.mocked(goalService.getUserGoals).mockRejectedValue(new Error('boom'));
+    vi.mocked(goalRepository.getGoalTimeline).mockRejectedValue(
+      new Error('boom')
+    );
 
     const result = await tools.sparky_manage_goals.execute!(
-      { action: 'get_goals' },
+      { action: 'list_goal_timeline' },
       opts
     );
 
@@ -756,7 +602,11 @@ describe('sparky_get_goal_snapshot', () => {
     );
 
     expect(result).toBe(
-      JSON.stringify({ ...snapshotFields, goal_directions: {} })
+      JSON.stringify({
+        date: '2026-06-01',
+        ...snapshotFields,
+        goal_directions: {},
+      })
     );
     expect(goalService.getUserGoals).toHaveBeenCalledWith(
       'user-1',
@@ -764,6 +614,43 @@ describe('sparky_get_goal_snapshot', () => {
       undefined,
       true
     );
+  });
+
+  // Through the published schema, which drops fields it does not know.
+  const manage = (args: Record<string, unknown>) =>
+    tools.sparky_manage_goals.execute!(
+      (tools.sparky_manage_goals.inputSchema as z.ZodType).parse(args) as never,
+      opts
+    );
+
+  it.each(['target_date', 'date', 'entry_date'])(
+    'refuses goals sent with %s instead of saving them from today',
+    async (field) => {
+      const result = await manage({
+        action: 'set_goals',
+        [field]: '2027-01-01',
+        calories: 2000,
+      });
+      expect(result).toContain('Error [');
+      expect(result).toContain(field);
+      expect(goalService.manageGoalTimeline).not.toHaveBeenCalled();
+    }
+  );
+
+  it('still reads the goals of target_date without an action', async () => {
+    vi.mocked(goalService.getUserGoals).mockResolvedValue({ calories: 2000 });
+    expect(
+      JSON.parse((await manage({ target_date: '2026-06-01' })) as string)
+    ).toMatchObject({ date: '2026-06-01' });
+  });
+
+  it('takes date for target_date, as the other day tools do', async () => {
+    vi.mocked(goalService.getUserGoals).mockResolvedValue({ calories: 2000 });
+    const result = await tools.sparky_get_goal_snapshot.execute!(
+      { date: '2026-06-01' },
+      opts
+    );
+    expect(JSON.parse(result as string)).toMatchObject({ date: '2026-06-01' });
   });
 
   it('includes the day of calorie cycling when switched on', async () => {
@@ -784,6 +671,7 @@ describe('sparky_get_goal_snapshot', () => {
 
     expect(result).toBe(
       JSON.stringify({
+        date: todayInZone('UTC'),
         calories: 2161,
         calorie_cycling: {
           status: 'active',
@@ -803,7 +691,11 @@ describe('sparky_get_goal_snapshot', () => {
     const result = await tools.sparky_get_goal_snapshot.execute!({}, opts);
 
     expect(result).toBe(
-      JSON.stringify({ calories: 2000, goal_directions: {} })
+      JSON.stringify({
+        date: todayInZone('UTC'),
+        calories: 2000,
+        goal_directions: {},
+      })
     );
     expect(goalService.getUserGoals).toHaveBeenCalledWith(
       'user-1',
@@ -813,10 +705,46 @@ describe('sparky_get_goal_snapshot', () => {
     );
   });
 
-  // #2115/#1958/#1925: this tool projects the server's goal object down to
-  // its own hand-enumerated column set (GOAL_SNAPSHOT_FIELDS), separate from
-  // sparky_manage_goals' get_goals action, so it needed the same caffeine_mg
-  // and alcohol_g addition independently.
+  it('includes the steps goal and custom nutrients, and keeps unset goals null', async () => {
+    vi.mocked(goalService.getUserGoals).mockResolvedValue({
+      calories: 2000.04,
+      protein: null,
+      added_sugars: null,
+      target_steps: 8000,
+      custom_nutrients: { Omega3: 1.6666666666666667, Zinc: null },
+    });
+
+    const result = await tools.sparky_get_goal_snapshot.execute!({}, opts);
+
+    expect(JSON.parse(result as string)).toEqual({
+      date: todayInZone('UTC'),
+      calories: 2000,
+      protein: null,
+      added_sugars: null,
+      target_steps: 8000,
+      custom_nutrients: { Omega3: 1.7, Zinc: null },
+      goal_directions: {},
+    });
+  });
+
+  it('says what breastfeeding added to the day', async () => {
+    vi.mocked(goalService.getUserGoals).mockResolvedValue({
+      calories: 2500,
+      breastfeeding: {
+        status: 'added',
+        calculatedKcal: 500,
+        addedKcal: 500,
+        source: 'calculated',
+        stage: 'months0to6',
+      },
+    });
+    const result = await tools.sparky_get_goal_snapshot.execute!({}, opts);
+    expect(JSON.parse(result as string).breastfeeding).toMatchObject({
+      status: 'added',
+      added_kcal: 500,
+    });
+  });
+
   it('includes caffeine_mg and alcohol_g when set', async () => {
     vi.mocked(goalService.getUserGoals).mockResolvedValue({
       calories: 2000,
@@ -828,6 +756,7 @@ describe('sparky_get_goal_snapshot', () => {
 
     expect(result).toBe(
       JSON.stringify({
+        date: todayInZone('UTC'),
         calories: 2000,
         caffeine_mg: 300,
         alcohol_g: 20,
@@ -848,6 +777,7 @@ describe('sparky_get_goal_snapshot', () => {
 
     expect(result).toBe(
       JSON.stringify({
+        date: todayInZone('UTC'),
         calories: 2000,
         goal_directions: {
           calories: { goalType: 'target', targetMin: 1800, targetMax: 2200 },
@@ -1267,5 +1197,476 @@ describe('sparky_get_goal_snapshot', () => {
       expect(goalService.manageGoalTimeline).not.toHaveBeenCalled();
       expect(onboardingService.setTargetWeight).not.toHaveBeenCalled();
     });
+  });
+});
+
+describe('goal directions', () => {
+  const GOALS = {
+    calories: 1950,
+    protein: 150,
+    carbs: 200,
+    fat: 60,
+    water_goal_ml: 2000,
+    sodium: 2300,
+    caffeine_mg: null,
+    alcohol_g: null,
+    custom_nutrients: { Magnesium: 400 },
+  };
+
+  it('the snapshot still has the goals when the directions fail to load', async () => {
+    vi.mocked(goalService.getUserGoals).mockResolvedValue(GOALS);
+    vi.mocked(
+      nutrientGoalPreferenceService.getEffectiveGoalTypes
+    ).mockRejectedValue(new Error('boom'));
+
+    const result = JSON.parse(
+      (await tools.sparky_get_goal_snapshot.execute!(
+        { target_date: '2026-06-01' },
+        opts
+      )) as string
+    );
+
+    expect(result).toMatchObject({ calories: 1950, caffeine_mg: null });
+    expect(result).not.toHaveProperty('goal_directions');
+    expect(result.note).toMatch(/directions could not be loaded/);
+  });
+
+  it('set_goals saves directions alone without a goal timeline entry', async () => {
+    const result = await tools.sparky_manage_goals.execute!(
+      {
+        action: 'set_goals',
+        goal_directions: {
+          calories: 'maximum',
+          protein: 'minimum',
+          sodium: 'default',
+          carbs: { direction: 'target', min: 180, max: 220 },
+        },
+      },
+      opts
+    );
+
+    expect(
+      nutrientGoalPreferenceService.setGoalPreferences
+    ).toHaveBeenCalledWith('user-1', [
+      { nutrientKey: 'calories', goalType: 'maximum' },
+      { nutrientKey: 'protein', goalType: 'minimum' },
+      { nutrientKey: 'sodium', goalType: 'default' },
+      {
+        nutrientKey: 'carbs',
+        goalType: 'target',
+        targetMin: 180,
+        targetMax: 220,
+      },
+    ]);
+    expect(goalService.manageGoalTimeline).not.toHaveBeenCalled();
+    expect(goalService.getUserGoals).not.toHaveBeenCalled();
+    expect(isToolErrorText(result as string)).toBe(false);
+    expect(result).toMatch(/calories: maximum/);
+    expect(result).toMatch(/sodium: default/);
+  });
+
+  it('infers set_goals from goal_directions alone', async () => {
+    await tools.sparky_manage_goals.execute!(
+      { goal_directions: { calories: 'maximum' } },
+      opts
+    );
+
+    expect(
+      nutrientGoalPreferenceService.setGoalPreferences
+    ).toHaveBeenCalledWith('user-1', [
+      { nutrientKey: 'calories', goalType: 'maximum' },
+    ]);
+  });
+
+  it('says start_date does not apply to directions alone', async () => {
+    const result = await tools.sparky_manage_goals.execute!(
+      {
+        action: 'set_goals',
+        start_date: '2026-06-01',
+        goal_directions: { calories: 'maximum' },
+      },
+      opts
+    );
+
+    expect(goalService.manageGoalTimeline).not.toHaveBeenCalled();
+    expect(result).toMatch(/start_date was not used/);
+  });
+
+  it('set_goals checks directions first and saves them after the goal values', async () => {
+    vi.mocked(goalService.getUserGoals).mockResolvedValue(GOALS);
+    const order: string[] = [];
+    vi.mocked(
+      nutrientGoalPreferenceService.validateGoalPreferenceChanges
+    ).mockImplementation(async () => {
+      order.push('check');
+    });
+    vi.mocked(
+      nutrientGoalPreferenceService.setGoalPreferences
+    ).mockImplementation(async () => {
+      order.push('directions');
+    });
+    vi.mocked(goalService.manageGoalTimeline).mockImplementation(async () => {
+      order.push('timeline');
+      return {} as never;
+    });
+
+    const result = await tools.sparky_manage_goals.execute!(
+      {
+        action: 'set_goals',
+        start_date: '2026-06-01',
+        calories: 1900,
+        goal_directions: { calories: 'maximum' },
+      },
+      opts
+    );
+
+    expect(order).toEqual(['check', 'timeline', 'directions']);
+    expect(goalService.manageGoalTimeline).toHaveBeenCalledWith(
+      'user-1',
+      expect.objectContaining({ p_calories: 1900 })
+    );
+    // Directions are not a goal column.
+    expect(
+      vi.mocked(goalService.manageGoalTimeline).mock.calls[0][1]
+    ).not.toHaveProperty('goal_directions');
+    expect(isToolErrorText(result as string)).toBe(false);
+  });
+
+  it('leaves the directions as they were when the goal timeline write fails', async () => {
+    vi.mocked(goalService.getUserGoals).mockResolvedValue(GOALS);
+    vi.mocked(goalService.manageGoalTimeline).mockRejectedValue(
+      new Error('db down')
+    );
+
+    const result = await tools.sparky_manage_goals.execute!(
+      {
+        action: 'set_goals',
+        start_date: '2026-06-01',
+        calories: 1900,
+        weight: 80,
+        weight_unit: 'kg',
+        goal_directions: { calories: 'maximum' },
+      },
+      opts
+    );
+
+    // As before directions existed: the call fails and nothing new applies,
+    // so a new maximum never meets the old calorie value.
+    expect(result).toBe(DB_ERROR_TEXT);
+    expect(
+      nutrientGoalPreferenceService.setGoalPreferences
+    ).not.toHaveBeenCalled();
+    expect(onboardingService.setTargetWeight).not.toHaveBeenCalled();
+  });
+
+  it('leaves the directions as they were when reading the goals fails', async () => {
+    vi.mocked(goalService.getUserGoals).mockRejectedValue(new Error('db down'));
+    const result = await tools.sparky_manage_goals.execute!(
+      {
+        action: 'set_goals',
+        calories: 1900,
+        goal_directions: { calories: 'maximum' },
+      },
+      opts
+    );
+    expect(result).toBe(DB_ERROR_TEXT);
+    expect(goalService.manageGoalTimeline).not.toHaveBeenCalled();
+    expect(
+      nutrientGoalPreferenceService.setGoalPreferences
+    ).not.toHaveBeenCalled();
+  });
+
+  it('says the goals are saved when only the directions then fail', async () => {
+    vi.mocked(goalService.getUserGoals).mockResolvedValue(GOALS);
+    vi.mocked(
+      nutrientGoalPreferenceService.setGoalPreferences
+    ).mockRejectedValue(new Error('db down'));
+    const result = (await tools.sparky_manage_goals.execute!(
+      {
+        action: 'set_goals',
+        start_date: '2026-06-01',
+        calories: 1900,
+        goal_directions: { calories: 'maximum' },
+      },
+      opts
+    )) as string;
+    expect(isToolErrorText(result)).toBe(false);
+    expect(result).toContain(
+      'goals set successfully starting from 2026-06-01, but the goal directions (calories: maximum) were NOT saved'
+    );
+    expect(result).toMatch(/Do not repeat this call/);
+    expect(result).toMatch(
+      /A call with only goal_directions saves the directions without touching the goal timeline/
+    );
+  });
+
+  it('says the target weight was not saved either when the directions fail', async () => {
+    vi.mocked(goalService.getUserGoals).mockResolvedValue(GOALS);
+    vi.mocked(
+      nutrientGoalPreferenceService.setGoalPreferences
+    ).mockRejectedValue(new Error('db down'));
+    const result = (await tools.sparky_manage_goals.execute!(
+      {
+        action: 'set_goals',
+        calories: 1900,
+        weight: 80,
+        weight_unit: 'kg',
+        goal_directions: { calories: 'maximum' },
+      },
+      opts
+    )) as string;
+    expect(result).toMatch(/target weight of 80 kg was not saved either/);
+    expect(result).toMatch(/only goal_directions and weight saves them/);
+    expect(onboardingService.setTargetWeight).not.toHaveBeenCalled();
+  });
+
+  it('refuses an unknown nutrient key before writing anything', async () => {
+    vi.mocked(
+      nutrientGoalPreferenceService.validateGoalPreferenceChanges
+    ).mockRejectedValue(
+      Object.assign(new Error('Unknown nutrient key: water_goal_ml'), {
+        name: 'GoalPreferenceValidationError',
+      })
+    );
+
+    const result = await tools.sparky_manage_goals.execute!(
+      {
+        action: 'set_goals',
+        calories: 1900,
+        goal_directions: { water_goal_ml: 'maximum' },
+      },
+      opts
+    );
+
+    expect(isToolErrorText(result as string)).toBe(true);
+    expect(result).toMatch(/water_goal_ml/);
+    expect(goalService.manageGoalTimeline).not.toHaveBeenCalled();
+  });
+
+  it('rejects a direction it does not know and a target without its band', () => {
+    expect(
+      manageGoalsSchema.safeParse({
+        action: 'set_goals',
+        goal_directions: { calories: 'floor' },
+      }).success
+    ).toBe(false);
+    expect(
+      manageGoalsSchema.safeParse({
+        action: 'set_goals',
+        goal_directions: { calories: 'target' },
+      }).success
+    ).toBe(false);
+    for (const blank of [null, '', ' ', true]) {
+      expect(
+        manageGoalsSchema.safeParse({
+          action: 'set_goals',
+          goal_directions: {
+            calories: { direction: 'target', min: blank, max: blank },
+          },
+        }).success
+      ).toBe(false);
+    }
+    expect(
+      manageGoalsSchema.safeParse({
+        action: 'set_goals',
+        goal_directions: {
+          calories: { direction: 'target', min: 2200, max: 1800 },
+        },
+      }).success
+    ).toBe(false);
+    expect(
+      manageGoalsInput.safeParse({
+        action: 'set_goals',
+        goal_directions: { calories: 'maximum' },
+      }).success
+    ).toBe(true);
+  });
+
+  it('treats an empty goal_directions as not given', async () => {
+    await tools.sparky_manage_goals.execute!(
+      { action: 'set_goals', weight: 80, goal_directions: {} },
+      opts
+    );
+
+    expect(
+      nutrientGoalPreferenceService.setGoalPreferences
+    ).not.toHaveBeenCalled();
+    expect(goalService.manageGoalTimeline).not.toHaveBeenCalled();
+    expect(onboardingService.setTargetWeight).toHaveBeenCalledWith(
+      'user-1',
+      80
+    );
+  });
+
+  it('saves directions and the target weight without a timeline entry', async () => {
+    const result = await tools.sparky_manage_goals.execute!(
+      {
+        action: 'set_goals',
+        weight: 80,
+        goal_directions: { calories: 'maximum' },
+      },
+      opts
+    );
+
+    expect(nutrientGoalPreferenceService.setGoalPreferences).toHaveBeenCalled();
+    expect(onboardingService.setTargetWeight).toHaveBeenCalledWith(
+      'user-1',
+      80
+    );
+    expect(goalService.manageGoalTimeline).not.toHaveBeenCalled();
+    expect(result).toMatch(/Target weight set to 80 kg/);
+  });
+
+  it("writes no directions when a weight in a family member's account refuses the call", async () => {
+    vi.mocked(actorUserIdFor).mockReturnValue('someone-else');
+    const result = await tools.sparky_manage_goals.execute!(
+      {
+        action: 'set_goals',
+        weight: 70,
+        goal_directions: { calories: 'maximum' },
+      },
+      opts
+    );
+    expect(result).toMatch(/own account/);
+    expect(
+      nutrientGoalPreferenceService.setGoalPreferences
+    ).not.toHaveBeenCalled();
+  });
+
+  it('says the directions were saved when the target weight then fails', async () => {
+    vi.mocked(onboardingService.setTargetWeight).mockRejectedValueOnce(
+      new Error('db down')
+    );
+    const result = await tools.sparky_manage_goals.execute!(
+      {
+        action: 'set_goals',
+        weight: 80,
+        goal_directions: { calories: 'maximum' },
+      },
+      opts
+    );
+    expect(result).toMatch(
+      /Partial success: Goal directions set \(calories: maximum\)/
+    );
+    expect(result).toMatch(/target weight of 80 kg was NOT saved/);
+    // A replay would write the directions again; only the weight is retried.
+    expect(result).not.toMatch(/Repeating the same call is safe/);
+    expect(result).toMatch(/call set_goals with only weight and weight_unit/);
+    expect(goalService.manageGoalTimeline).not.toHaveBeenCalled();
+  });
+
+  it('refuses a custom nutrient the user does not have before writing anything', async () => {
+    vi.mocked(goalService.getUserGoals).mockResolvedValue(GOALS);
+    const result = await tools.sparky_manage_goals.execute!(
+      {
+        custom_nutrients: { Magnesuim: 100 },
+        goal_directions: { calories: 'maximum' },
+      },
+      opts
+    );
+    expect(isToolErrorText(result as string)).toBe(true);
+    expect(result).toMatch(/Magnesuim is not a custom nutrient/);
+    expect(goalService.manageGoalTimeline).not.toHaveBeenCalled();
+    expect(
+      nutrientGoalPreferenceService.setGoalPreferences
+    ).not.toHaveBeenCalled();
+  });
+
+  it('writes nothing for an empty goal_directions with no other fields', async () => {
+    for (const args of [
+      { goal_directions: {} },
+      { action: 'set_goals' as const, goal_directions: {} },
+      {
+        action: 'set_goals' as const,
+        start_date: '2026-06-01',
+        goal_directions: {},
+      },
+    ]) {
+      const result = await tools.sparky_manage_goals.execute!(args, opts);
+      expect(isToolErrorText(result as string)).toBe(true);
+      expect(result).toMatch(/nothing to set/);
+    }
+    expect(goalService.manageGoalTimeline).not.toHaveBeenCalled();
+    expect(
+      nutrientGoalPreferenceService.setGoalPreferences
+    ).not.toHaveBeenCalled();
+  });
+
+  it('names the directions when only the target weight fails after the goals', async () => {
+    vi.mocked(goalService.getUserGoals).mockResolvedValue(GOALS);
+    vi.mocked(onboardingService.setTargetWeight).mockRejectedValueOnce(
+      new Error('db down')
+    );
+    const result = await tools.sparky_manage_goals.execute!(
+      {
+        action: 'set_goals',
+        start_date: '2026-06-01',
+        calories: 1900,
+        weight: 80,
+        goal_directions: { calories: 'maximum', protein: 'minimum' },
+      },
+      opts
+    );
+    expect(result).toContain(
+      'goals set successfully starting from 2026-06-01 and goal directions set (calories: maximum, protein: minimum), but the target weight of 80 kg was NOT saved'
+    );
+  });
+
+  it('refuses a null or blank goal_directions with nothing else to set', async () => {
+    vi.mocked(goalService.getUserGoals).mockResolvedValue(GOALS);
+    for (const goalDirections of [null, '', '  ']) {
+      const raw = {
+        action: 'set_goals' as const,
+        start_date: '2026-06-01',
+        goal_directions: goalDirections as never,
+      };
+      // Straight from chat, and as the MCP adapter hands it over after parsing.
+      for (const args of [raw, manageGoalsInput.parse(raw)]) {
+        const result = await tools.sparky_manage_goals.execute!(args, opts);
+        expect(isToolErrorText(result as string)).toBe(true);
+        expect(result).toMatch(/goal_directions is empty/);
+      }
+    }
+    expect(goalService.manageGoalTimeline).not.toHaveBeenCalled();
+  });
+
+  it('ignores a null goal_directions next to goal values', async () => {
+    vi.mocked(goalService.getUserGoals).mockResolvedValue(GOALS);
+    const result = await tools.sparky_manage_goals.execute!(
+      {
+        action: 'set_goals',
+        calories: 1900,
+        goal_directions: null as never,
+      },
+      opts
+    );
+    expect(isToolErrorText(result as string)).toBe(false);
+    expect(goalService.manageGoalTimeline).toHaveBeenCalled();
+    expect(
+      nutrientGoalPreferenceService.setGoalPreferences
+    ).not.toHaveBeenCalled();
+  });
+
+  it('refuses an infinite target band end', () => {
+    for (const max of ['Infinity', '1e999']) {
+      expect(
+        manageGoalsSchema.safeParse({
+          action: 'set_goals',
+          goal_directions: { calories: { direction: 'target', min: 1, max } },
+        }).success
+      ).toBe(false);
+    }
+  });
+
+  it('refuses an empty goal_directions that came through the MCP schema', async () => {
+    vi.mocked(goalService.getUserGoals).mockResolvedValue(GOALS);
+    const parsed = manageGoalsInput.parse({
+      action: 'set_goals',
+      goal_directions: {},
+    });
+    const result = await tools.sparky_manage_goals.execute!(parsed, opts);
+    expect(isToolErrorText(result as string)).toBe(true);
+    expect(result).toMatch(/goal_directions is empty/);
+    expect(goalService.manageGoalTimeline).not.toHaveBeenCalled();
   });
 });

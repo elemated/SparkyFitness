@@ -7,6 +7,7 @@ import {
   VitalsEntriesInitializer,
   DailyHealthMetrics,
   DailyHealthMetricsInitializer,
+  MAX_STEP_INTERVAL_SECONDS,
 } from '@workspace/shared';
 import { log } from '../config/logging.js';
 import { isUniqueViolationOn } from '../utils/uniqueViolation.js';
@@ -82,6 +83,100 @@ export async function getHealthMetricSamples(
       [userId, metric, startDate, endDate]
     )) as { rows: HealthMetricSamples[] };
     return res.rows;
+  } finally {
+    client.release();
+  }
+}
+
+/** Most intervals read from one stored day row, as in Strain's step reader, so the work per request has a fixed bound. */
+const MAX_WALKING_STEP_SAMPLES_PER_DAY = 5000;
+
+/** One day's walking steps outside workouts, from the provider that counted the most steps. */
+export interface DayWalkingSteps {
+  /** The person's local day, YYYY-MM-DD. */
+  day: string;
+  /** Every step that provider counted outside workouts that day. */
+  totalSteps: number;
+  /** Its intervals at `minCadence` steps a minute or faster, in no order. */
+  samples: { t: string; steps: number; seconds: number }[];
+}
+
+/**
+ * Per-interval `steps` samples for a range of days, reduced in SQL to what a
+ * walking load needs, so a 90-day report does not load every minute of every
+ * day. For each day only the provider that counted the most steps is used (a
+ * phone and a Garmin watch syncing the same walk would otherwise both count
+ * it), and of that provider's samples only those at `minCadence` steps a
+ * minute or faster come back (slower ones earn no walking
+ * load). Days with no steps are absent.
+ */
+export async function getWalkingStepsByDay(
+  userId: string,
+  startDate: string,
+  endDate: string,
+  minCadence: number
+): Promise<DayWalkingSteps[]> {
+  const client = await getClient(userId);
+  try {
+    const res = (await client.query(
+      `WITH day_rows AS (
+         SELECT TO_CHAR(entry_date, 'YYYY-MM-DD') AS day, source_provider, samples
+         FROM health_metric_samples
+         WHERE user_id = $1 AND metric = 'steps'
+           AND entry_date BETWEEN $2 AND $3
+       ),
+       interval_samples AS (
+         SELECT r.day, r.source_provider, x.t, x.steps, x.seconds
+         FROM day_rows r
+         CROSS JOIN LATERAL (
+           SELECT s->>'t' AS t,
+                  (s->>'steps')::float8 AS steps,
+                  (s->>'seconds')::float8 AS seconds
+           FROM jsonb_array_elements(r.samples) s
+           WHERE jsonb_typeof(s) = 'object'
+             AND jsonb_typeof(s->'steps') = 'number'
+             AND jsonb_typeof(s->'seconds') = 'number'
+             AND (s->>'seconds')::float8 <= ${MAX_STEP_INTERVAL_SECONDS}
+             AND s->>'t' IS NOT NULL
+             AND s->>'ex' IS NULL
+           LIMIT ${MAX_WALKING_STEP_SAMPLES_PER_DAY}
+         ) x
+       ),
+       best AS (
+         SELECT DISTINCT ON (day) day, source_provider, SUM(steps) AS total
+         FROM interval_samples
+         GROUP BY day, source_provider
+         HAVING SUM(steps) > 0
+         ORDER BY day, SUM(steps) DESC, source_provider
+       )
+       SELECT b.day, b.total,
+              COALESCE(
+                jsonb_agg(jsonb_build_array(i.t, i.steps, i.seconds))
+                  FILTER (WHERE i.seconds > 0 AND i.steps * 60 >= $4 * i.seconds),
+                '[]'::jsonb
+              ) AS walking
+       FROM best b
+       JOIN interval_samples i
+         ON i.day = b.day AND i.source_provider = b.source_provider
+       GROUP BY b.day, b.total
+       ORDER BY b.day`,
+      [userId, startDate, endDate, minCadence]
+    )) as {
+      rows: {
+        day: string;
+        total: string | number;
+        walking: [string, number, number][];
+      }[];
+    };
+    return res.rows.map((row) => ({
+      day: row.day,
+      totalSteps: Number(row.total),
+      samples: row.walking.map(([t, steps, seconds]) => ({
+        t,
+        steps: Number(steps),
+        seconds: Number(seconds),
+      })),
+    }));
   } finally {
     client.release();
   }
@@ -280,6 +375,34 @@ export async function bulkUpsertVitals(
       }
     }
     return results;
+  } finally {
+    client.release();
+  }
+}
+
+/**
+ * Real VO2 max readings (never carried forward from an earlier day) between two
+ * days, one row per day and source.
+ */
+export async function getVo2MaxReadings(
+  userId: string,
+  startDate: string,
+  endDate: string
+): Promise<{ entry_date: string; source_provider: string; vo2_max: number }[]> {
+  const client = await getClient(userId);
+  try {
+    const result = await client.query(
+      `SELECT TO_CHAR(entry_date, 'YYYY-MM-DD') AS entry_date,
+              source_provider,
+              vo2_max::float8 AS vo2_max
+         FROM daily_health_metrics
+        WHERE user_id = $1
+          AND entry_date BETWEEN $2 AND $3
+          AND vo2_max IS NOT NULL
+        ORDER BY entry_date, source_provider`,
+      [userId, startDate, endDate]
+    );
+    return result.rows;
   } finally {
     client.release();
   }
@@ -615,8 +738,8 @@ export async function upsertDailyHealthMetrics(
          lactate_threshold_speed_mps, walking_asymmetry_percentage, hill_score, race_prediction_5k_seconds,
          race_prediction_10k_seconds, race_prediction_half_marathon_seconds, race_prediction_marathon_seconds,
          recovery_time_hours, training_readiness_score, endurance_score, weekly_training_load, acute_training_load,
-         chronic_training_load, acwr_ratio, avg_stress_level, max_stress_level, body_battery_charged, body_battery_drained, body_battery_highest, body_battery_lowest, total_mindful_minutes, updated_at)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $41, $42, $43, $44, $45, $46, NOW())
+         chronic_training_load, acwr_ratio, avg_stress_level, max_stress_level, body_battery_charged, body_battery_drained, body_battery_highest, body_battery_lowest, total_mindful_minutes, total_calories_resting, updated_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $41, $42, $43, $44, $45, $46, $47, NOW())
        ON CONFLICT (user_id, entry_date, source_provider)
        DO UPDATE SET
          device_name = COALESCE(EXCLUDED.device_name, daily_health_metrics.device_name),
@@ -648,6 +771,18 @@ export async function upsertDailyHealthMetrics(
              )
            THEN EXCLUDED.total_calories_captured_at
            ELSE daily_health_metrics.total_calories_captured_at
+         END,
+         -- The snapshot's resting part (Device Projection reads it against the
+         -- capture time) advances with it too, even to NULL when the newer
+         -- total has none.
+         total_calories_resting = CASE
+           WHEN EXCLUDED.total_calories IS NOT NULL
+             AND (
+               daily_health_metrics.total_calories_captured_at IS NULL
+               OR EXCLUDED.total_calories_captured_at > daily_health_metrics.total_calories_captured_at
+             )
+           THEN EXCLUDED.total_calories_resting
+           ELSE daily_health_metrics.total_calories_resting
          END,
          highly_active_seconds = COALESCE(EXCLUDED.highly_active_seconds, daily_health_metrics.highly_active_seconds),
          active_seconds = COALESCE(EXCLUDED.active_seconds, daily_health_metrics.active_seconds),
@@ -731,6 +866,10 @@ export async function upsertDailyHealthMetrics(
         metric.body_battery_highest ?? null,
         metric.body_battery_lowest ?? null,
         metric.total_mindful_minutes ?? null,
+        // Only ever stored as part of a total's snapshot.
+        metric.total_calories === null || metric.total_calories === undefined
+          ? null
+          : (metric.total_calories_resting ?? null),
       ]
     )) as { rows: DailyHealthMetrics[] };
     return res.rows[0];
@@ -926,6 +1065,7 @@ export async function getDeviceTotalCaloriesByDateRange(
       `SELECT entry_date::text,
               source_provider,
               total_calories::float8,
+              total_calories_resting::float8 AS resting_calories,
               COALESCE(total_calories_captured_at, updated_at, created_at) AS captured_at
        FROM daily_health_metrics
        WHERE user_id = $1

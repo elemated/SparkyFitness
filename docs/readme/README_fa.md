@@ -36,6 +36,12 @@ SparkyFitness یک پلتفرم خودمیزبان برای پیگیری تنا�
 
 داده‌های سلامت را روی زیرساختی که خودتان کنترل می‌کنید ذخیره و مدیریت می‌کند، بدون وابستگی به سرویس‌های شخص ثالث.
 
+**دموی زنده:** SparkyFitness را بدون نصب چیزی در [demo.sparkyfitness.com](https://demo.sparkyfitness.com/) امتحان کنید.
+
+## Home Assistant
+
+کالری، درشت‌مغذی‌ها، تمرین‌ها و موارد دیگر امروز را در [Home Assistant](https://www.home-assistant.io/) نمایش دهید و از اتوماسیون‌های خود آب، دارو، مسواک و وزن را ثبت کنید. به یک سرور SparkyFitness در حال اجرا و یک کلید API نیاز دارد. [راهنمای راه‌اندازی](https://codewithcj.github.io/SparkyFitness/features/home-assistant) را ببینید.
+
 ## قابلیت‌های اصلی
 
 - پیگیری تغذیه، ورزش، آب‌رسانی، خواب، روزه‌داری، حال‌وهوا و اندازه‌های بدن
@@ -88,6 +94,7 @@ SparkyFitness با پلتفرم‌های خارجی، دستگاه‌های پو
 - **Oura**
 - **Withings**
 - **COROS**
+- **Huawei Health** (آزمایش‌نشده)
 - **Amazfit / Zepp** (آزمایشی، از طریق ZeppBridge)
 
 ### تمرین‌ها و ردیابی فعالیت
@@ -99,13 +106,15 @@ SparkyFitness با پلتفرم‌های خارجی، دستگاه‌های پو
 
 ### پایگاه‌های دادهٔ غذا و تغذیه
 
+سیزده ارائه‌دهنده در برنامه در دسترس هستند: پایگاه‌های داده زیر (به‌جز Nutritionix) و همچنین Mealie و Tandoor در بخش مدیران دستور پخت.
+
 - **Open Food Facts**
 - **USDA FoodData Central**
 - **CookTool** (مواد اولیهٔ مرجع USDA)
 - **NutrientGraph** (پایگاه دادهٔ گرافی چندزبانه با مجموعه‌داده‌های USDA و CIQUAL فرانسه)
 - **food-info.org** (پنل ترکیبات غذایی)
 - **FatSecret**
-- **Nutritionix**
+- **Nutritionix** (قدیمی؛ در جایی که ارائه‌دهندهٔ فعال Nutritionix از قبل پیکربندی شده باشد هنوز جست‌وجو می‌کند و جزو ۱۳ مورد نیست)
 - **Swiss Food Database**
 - **Canadian Nutrient File (Health Canada)**
 - **Swedish Food Agency (Livsmedelsverket)**

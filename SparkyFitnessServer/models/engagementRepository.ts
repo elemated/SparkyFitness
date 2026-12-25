@@ -23,6 +23,34 @@ async function getLastExerciseDate(
   }
 }
 
+interface WeightRow {
+  // pg returns NUMERIC as a string and DATE as a Date.
+  weight: string | number;
+  entry_date: Date | string;
+}
+
+// Every weigh-in from `startDate` (a user-timezone day string) on, oldest first,
+// for the shared plateau check.
+async function getWeightsSince(
+  userId: string,
+  startDate: string
+): Promise<WeightRow[]> {
+  const client = await getClient(userId);
+  try {
+    const result = await client.query(
+      `SELECT weight, entry_date FROM check_in_measurements
+       WHERE user_id = $1 AND weight IS NOT NULL AND entry_date >= $2
+         AND entry_date <= CURRENT_DATE + 1
+       ORDER BY entry_date ASC`,
+      [userId, startDate]
+    );
+    return result.rows as WeightRow[];
+  } finally {
+    client.release();
+  }
+}
+
+// The latest `limit` weigh-ins, newest first, for the coach signal.
 async function getRecentWeights(userId: string, limit = 7) {
   const client = await getClient(userId);
   try {
@@ -37,7 +65,6 @@ async function getRecentWeights(userId: string, limit = 7) {
     client.release();
   }
 }
-
 // Distinct days with any food/exercise/check-in entry in the 7 days before
 // `today`, the caller's user-timezone day string.
 async function getWeeklyLoggedDayCount(
@@ -64,8 +91,8 @@ async function getWeeklyLoggedDayCount(
 }
 
 // All distinct days with any logged data, newest first. The streak walk over
-// these dates happens in the tool layer.
-async function getLoggedDates(userId: string, sinceDay?: string) {
+// these dates happens in the caller.
+async function getLoggedDates(userId: string) {
   const client = await getClient(userId);
   try {
     const result = await client.query(
@@ -77,9 +104,8 @@ async function getLoggedDates(userId: string, sinceDay?: string) {
          UNION
          SELECT entry_date FROM check_in_measurements WHERE user_id = $1
        ) all_entries
-       WHERE $2::date IS NULL OR entry_date >= $2::date
        ORDER BY entry_date DESC`,
-      [userId, sinceDay ?? null]
+      [userId]
     );
     return result.rows;
   } finally {
@@ -131,6 +157,7 @@ async function getTodayActivityCounts(
 export {
   getLastExerciseDate,
   getRecentWeights,
+  getWeightsSince,
   getWeeklyLoggedDayCount,
   getLoggedDates,
   getTodayActivityCounts,
@@ -138,6 +165,7 @@ export {
 export default {
   getLastExerciseDate,
   getRecentWeights,
+  getWeightsSince,
   getWeeklyLoggedDayCount,
   getLoggedDates,
   getTodayActivityCounts,

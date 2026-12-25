@@ -79,6 +79,7 @@ test('logs the entry, route and telemetry from the watch figures', async () => {
   expect(attachExerciseEntryGpsTrack).toHaveBeenCalledTimes(1);
   expect(attachExerciseEntryWatchTelemetry).toHaveBeenCalledWith('e1', {
     hrSamples: expect.any(Array),
+    hrSource: 'watch',
     activeEnergyKcal: 210,
   });
 });
@@ -324,4 +325,17 @@ test('a jump rope files a Jump Rope entry with no distance', async () => {
     'e1',
     expect.objectContaining({ activeEnergyKcal: 210 })
   );
+});
+
+test('creates the entry under the id the phone made, and not under one it was not given', async () => {
+  const id = '44444444-4444-4444-8444-444444444444';
+  await saveWatchRun(outdoor, 'km', undefined, jest.fn(), null, id);
+  expect(createExerciseEntry).toHaveBeenLastCalledWith(
+    expect.objectContaining({ id })
+  );
+
+  await saveWatchRun(outdoor, 'km', undefined, jest.fn());
+  expect(
+    jest.mocked(createExerciseEntry).mock.calls.at(-1)![0]
+  ).not.toHaveProperty('id');
 });

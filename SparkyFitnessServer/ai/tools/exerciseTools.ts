@@ -2,15 +2,31 @@ import { tool } from 'ai';
 import { z } from 'zod';
 import {
   RIR_MAX,
+  addDays,
+  EXERCISE_ENTRY_MAX_SETS,
   entryOneRepMaxKg,
   isPlannedEntryRow,
   isWarmupSetType,
   RIR_MIN,
   DEFAULT_AMRAP_BONUS_MULTIPLIER,
-  DEFAULT_DELOAD_PERCENT,
+  defaultDeloadPercentFor,
+  doubleProgressionBottom,
+  doubleProgressionRangeProblem,
+  DOUBLE_PROGRESSION_RANGE_MESSAGES,
+  DEFAULT_DOUBLE_PROGRESSION_REP_STEP,
   decideAdaptiveAdjustment,
+  adaptiveAdjustmentForMode,
+  gymMachineTitle,
+  CANONICAL_EQUIPMENT,
+  CANONICAL_MUSCLES,
+  isBodyweightModality,
+  isCanonicalEquipment,
+  isCanonicalMuscle,
+  resolveCanonicalOrCustomEquipment,
+  resolveCanonicalOrCustomMuscle,
   shouldSuggestVariation,
   todayInZone,
+  volumeMultiplier,
   type AdaptiveReason,
   type ExerciseAlternativeReason,
   type WorkoutFeedbackDifficulty,
@@ -28,11 +44,16 @@ import {
   WorkoutEntryNotInSessionError,
   WorkoutSessionNotFoundError,
   setWorkoutFeedbackForEntry,
+  getWorkoutCoachingSettings,
 } from '../../services/workoutCoachingService.js';
 import { getWorkoutCoachingSignals } from '../../services/adaptiveWorkoutService.js';
 import { promises as fsp } from 'node:fs';
 import exerciseDb from '../../models/exercise.js';
-import exerciseEntryDb from '../../models/exerciseEntry.js';
+import externalProviderRepository from '../../models/externalProviderRepository.js';
+import exerciseEntryDb, {
+  type ExerciseDiaryScore,
+  type ExerciseDiarySession,
+} from '../../models/exerciseEntry.js';
 import workoutPresetRepository from '../../models/workoutPresetRepository.js';
 import {
   appendExerciseImage,
@@ -48,6 +69,14 @@ import {
   isOutboundUrlBlockedError,
 } from '../../utils/outboundUrlPolicy.js';
 import { resolveUploadPathWithinRoot } from '../../utils/uploadsPath.js';
+import {
+  ACTIVE_CALORIES,
+  fillEmptyEntryMusclesForUser,
+  findOwnExercisesNamed,
+  hasAssistedPlannedSets,
+  mergeExercises,
+  MergeExercisesError,
+} from '../../models/exerciseMerge.js';
 import { ERRORS, formatZodError, toolError } from './errors.js';
 import {
   findExerciseByExactName,
@@ -64,6 +93,8 @@ import { getResolvedExerciseCaloriesRange } from '../../services/exerciseCalorie
 import {
   normalizePagination,
   buildPaginatedResult,
+  DEFAULT_PAGE_SIZE,
+  MAX_PAGE_SIZE,
   type PaginatedResult,
 } from './pagination.js';
 import {
@@ -73,26 +104,48 @@ import {
   type PresetExerciseInput,
   type WodScoreInput,
   wodScoreInputSchema,
+  presetExerciseArraySchema,
   presetExerciseSchema,
   presetSetSchema,
   workoutExerciseSchema,
   workoutExercisesSchema,
   workoutSetSchema,
+  dropNotSetFields,
+  splitNameList,
   type WorkoutExerciseInput,
 } from './schemas/exercise.js';
-import { optionalDateSchema } from './schemas/common.js';
-import { normalizeActionArgs, normalizeDayKeywords } from './dates.js';
+import {
+  MAX_TOOL_DATE_RANGE_DAYS,
+  flagSchema,
+  optionalDateSchema,
+  pageNumber,
+  openDateRangeError,
+  toolDateRangeError,
+} from './schemas/common.js';
+import { truncateNote as previewText } from './truncation.js';
+import {
+  moveDayToEntryDate,
+  normalizeActionArgs,
+  normalizeDayKeywords,
+} from './dates.js';
+import {
+  removedActionError,
+  resolveRemovedToolCall,
+  runTool,
+} from './toolAliases.js';
 import { actorUserIdFor } from '../../db/poolManager.js';
+import { pickByName } from './foodNameResolution.js';
 import { ValidationError } from '../../utils/errors.js';
 
 // Unrecognized root-level keys that are safe to drop in the small-model
 // salvage: non-data-bearing flags/dates published on the shared flat input
 // schema for OTHER actions (confirmed → update/delete_workout_preset,
-// start_date/end_date → get_exercise_progress). Anything else — especially
+// start_date/end_date, which no action reads). Anything else — especially
 // data-bearing keys like `sets` — must fail validation rather than be
 // silently discarded (see #3341 review).
 const SAFE_DISCARD_KEYS = new Set([
   'confirmed',
+  'date',
   'start_date',
   'end_date',
   'create_if_missing',
@@ -108,19 +161,17 @@ const PER_ACTION_DISCARD_KEYS: Record<string, Set<string>> = {
 };
 
 const VALID_ACTIONS = [
-  'search_exercises',
   'create_exercise',
+  'update_exercise',
+  'merge_exercises',
   'duplicate_exercise',
   'log_exercise',
-  'list_exercise_diary',
   'get_workout_presets',
   'get_workout_preset',
   'log_workout_preset',
   'log_workout',
   'update_exercise_entry',
   'delete_exercise_entry',
-  'get_exercise_details',
-  'update_exercise',
   'delete_exercise',
   'sync_exercise_entries',
   'add_exercise_image',
@@ -128,10 +179,11 @@ const VALID_ACTIONS = [
   'create_workout_preset',
   'update_workout_preset',
   'delete_workout_preset',
-  'get_exercise_progress',
   'suggest_alternatives',
   'rate_workout',
   'get_workout_coaching',
+  'search_free_exercise_db',
+  'import_free_exercise_db',
 ];
 
 type WorkoutPresetSetRow = {
@@ -158,6 +210,13 @@ type WorkoutPresetExerciseRow = {
   deload_percent?: number | null;
   amrap_bonus_reps?: number | null;
   amrap_bonus_multiplier?: number | null;
+  rep_range_min?: number | null;
+  rep_step?: number | null;
+  machine?: {
+    name: string;
+    label: string | null;
+    notes: string | null;
+  } | null;
   sets?: WorkoutPresetSetRow[] | null;
 };
 
@@ -165,23 +224,37 @@ type WorkoutPresetExerciseRow = {
 // fixed mode) the engine never fires, so the stored defaults would be noise.
 function formatPresetProgression(ex: WorkoutPresetExerciseRow): string | null {
   const mode = ex.progression_mode ?? 'rep_goal';
-  if (mode === 'manual' || (!isSet(ex.rep_goal) && mode !== 'fixed')) {
+  if (
+    mode === 'manual' ||
+    (!isSet(ex.rep_goal) && mode !== 'fixed' && mode !== 'double_progression')
+  ) {
     return null;
   }
   const parts = [`progression_mode ${mode}`];
   if (isSet(ex.rep_goal)) parts.push(`rep_goal ${ex.rep_goal}`);
-  if (isSet(ex.increment_value)) {
-    const unit =
-      ex.increment_type === 'reps' || mode === 'step_load' ? ' reps' : 'kg';
+  if (mode === 'double_progression') {
     parts.push(
-      `increment_type ${ex.increment_type ?? 'weight'}`,
+      `rep_range_min ${doubleProgressionBottom(ex.rep_goal, ex.rep_range_min)}`,
+      `rep_step ${ex.rep_step ?? DEFAULT_DOUBLE_PROGRESSION_REP_STEP}`
+    );
+  }
+  if (isSet(ex.increment_value)) {
+    // Double progression always raises the weight, whatever type is stored.
+    const incrementType =
+      mode === 'double_progression'
+        ? 'weight'
+        : (ex.increment_type ?? 'weight');
+    const unit =
+      incrementType === 'reps' || mode === 'step_load' ? ' reps' : 'kg';
+    parts.push(
+      `increment_type ${incrementType}`,
       `increment_value ${ex.increment_value}${unit}`
     );
   }
   if (isSet(ex.failures_allowed)) {
     parts.push(
       `failures_allowed ${ex.failures_allowed}`,
-      `deload_percent ${ex.deload_percent ?? DEFAULT_DELOAD_PERCENT}`
+      `deload_percent ${ex.deload_percent ?? defaultDeloadPercentFor(mode)}`
     );
   }
   if (isSet(ex.amrap_bonus_reps)) {
@@ -285,7 +358,10 @@ function safeParseJson(value: unknown): string[] {
   if (Array.isArray(value)) return value;
   if (typeof value === 'string') {
     try {
-      return JSON.parse(value);
+      const parsed: unknown = JSON.parse(value);
+      // A stored "null" or a bare JSON string is not a list.
+      if (Array.isArray(parsed)) return parsed;
+      return typeof parsed === 'string' && parsed ? [parsed] : [];
     } catch {
       /* not JSON */
     }
@@ -310,28 +386,33 @@ interface ExerciseSetInput {
   rpe?: number;
   rir?: number;
   notes?: string;
+  side?: 'left' | 'right' | null;
 }
 
 // The set rows the exercise-entry repository expects: 1-based set_number plus
 // explicit nulls for absent fields (mirrors MCP's per-set INSERT defaults).
+// JSON-string sets skip the schema, so a blank value can still arrive here.
+const setValue = <T>(value: T | null | undefined) =>
+  typeof value === 'string' && value.trim() === '' ? null : (value ?? null);
+
 function toRepoSets(sets: ExerciseSetInput[]) {
   return sets.map((s, i) => ({
     set_number: i + 1,
-    set_type: s.set_type || 'Working Set',
-    reps: s.reps ?? null,
-    weight: s.weight ?? null,
+    set_type: setValue(s.set_type) || 'Working Set',
+    reps: setValue(s.reps),
+    weight: setValue(s.weight),
     // Sets may arrive as a JSON string that bypasses schema validation, so
     // round here to keep the integer-seconds duration column safe.
     duration: typeof s.duration === 'number' ? Math.round(s.duration) : null,
-    distance: s.distance ?? null,
-    rest_time: s.rest_time ?? null,
-    rpe: s.rpe ?? null,
+    distance: setValue(s.distance),
+    rest_time: setValue(s.rest_time),
+    rpe: setValue(s.rpe),
     // JSON-string sets skip the schema, so clamp to the column's range here.
     rir:
       typeof s.rir === 'number'
         ? Math.min(RIR_MAX, Math.max(RIR_MIN, s.rir))
         : null,
-    notes: s.notes ?? null,
+    notes: setValue(s.notes),
   }));
 }
 
@@ -615,7 +696,7 @@ async function resolveWorkoutExercises(
       'NOT_FOUND',
       `Nothing was logged.\n${problems.join('\n')}`,
       !nameMiss
-        ? 'Fix each listed item: use a valid exercise_id from search_exercises, or give the exercise_name instead, then retry.'
+        ? 'Fix each listed item: use a valid exercise_id from sparky_search_exercises, or give the exercise_name instead, then retry.'
         : actorUserIdFor(userId) === userId
           ? 'Ask the user which exercise they mean, then retry with its exercise_id, or set create_if_missing=true to create the missing names as custom exercises.'
           : 'Ask the user which exercise they mean, then retry with its exercise_id. create_if_missing is not available when logging for a family member.'
@@ -661,7 +742,7 @@ async function removeCreatedExercises(
     } catch (error) {
       log(
         'warn',
-        `[exerciseTools] Could not remove exercise ${id} after a failed log_workout`,
+        `[exerciseTools] Could not remove exercise ${id} after a failed log`,
         error
       );
     }
@@ -687,7 +768,7 @@ function formatLoggedWorkout(
   if (!session) {
     // Committed but not read back: say so, or a retry logs it twice.
     return formatConfirmation(
-      `Workout logged for ${entryDate}, but it could not be read back. Check list_exercise_diary for ${entryDate} before logging it again.${formatCreatedExercises(created)}`
+      `Workout logged for ${entryDate}, but it could not be read back. Check sparky_get_exercise_diary for ${entryDate} before logging it again.${formatCreatedExercises(created)}`
     );
   }
   // The session lists its entries by sort_order, which is the input order.
@@ -727,6 +808,8 @@ const PRESET_PROGRESSION_KEYS = [
   'deload_percent',
   'amrap_bonus_reps',
   'amrap_bonus_multiplier',
+  'rep_range_min',
+  'rep_step',
 ] as const;
 
 type PresetProgressionSettings = Pick<
@@ -758,6 +841,20 @@ function toPresetExercises(
       const value = ex[key] !== undefined ? ex[key] : matched?.[key];
       if (value !== undefined) Object.assign(settings, { [key]: value });
     }
+    // Double progression always ends in a weight increase, and the workout
+    // reads its increment as kilograms. A rep increment kept from another
+    // mode (or sent with one) is a count, not a weight: drop it so the
+    // default weight step applies. A value the model sends in this call
+    // without a type is meant for the new mode and kept as weight.
+    if (
+      settings.progression_mode === 'double_progression' &&
+      settings.increment_type === 'reps'
+    ) {
+      const valueIsRepCount =
+        ex.increment_value === undefined || ex.increment_type !== undefined;
+      settings.increment_type = 'weight';
+      if (valueIsRepCount) settings.increment_value = null;
+    }
     return {
       exercise_id: ex.exercise_id,
       sort_order: i,
@@ -768,6 +865,31 @@ function toPresetExercises(
       sets: ex.sets ? toRepoSets(ex.sets) : undefined,
     };
   });
+}
+
+// The preset API's double progression range rule, applied to the settings a
+// preset will store (after merging what the model left out), so the AI tools
+// can't save a range the editors and the preset API refuse.
+function presetRangeError(
+  exercises: readonly {
+    progression_mode?: string | null;
+    rep_goal?: number | null;
+    rep_range_min?: number | null;
+  }[]
+): string | null {
+  for (const [index, exercise] of exercises.entries()) {
+    const problem = doubleProgressionRangeProblem(
+      exercise.progression_mode,
+      exercise.rep_goal,
+      exercise.rep_range_min
+    );
+    if (problem) {
+      return ERRORS.VALIDATION(
+        `Exercise ${index + 1}: ${DOUBLE_PROGRESSION_RANGE_MESSAGES[problem]}`
+      );
+    }
+  }
+  return null;
 }
 
 // The log_workout fields presets have no column for. parsePresetExercises
@@ -783,36 +905,24 @@ const LOG_ONLY_ITEM_KEYS = [
 ] as const;
 const LOG_ONLY_SET_KEYS = ['rpe', 'rir'] as const;
 
-// Models send null or "" for fields they don't use. On log_workout items and
-// sets both mean "not set": the strict schema would reject a null note or an
-// empty exercise_name next to an ID, and z.coerce turns a null or "" rir into
-// 0 (to failure).
-// null is dropped for any key, as the MCP route already does for arrays.
-// A blank string only for known keys: a blank "weigth" must still fail the
-// strict schema.
+// On log_workout items and sets, null and "" mean "not set" (see
+// dropNotSetFields): the strict schema would reject a null note or an empty
+// exercise_name next to an ID, and z.coerce turns a null or "" rir into 0.
 const WORKOUT_ITEM_KEYS = new Set(Object.keys(workoutExerciseSchema.shape));
 const WORKOUT_SET_KEYS = new Set(Object.keys(workoutSetSchema.shape));
 
 function dropNullFields(items: unknown): unknown {
   if (!Array.isArray(items)) return items;
-  const strip = (value: unknown, keys: Set<string>): unknown => {
-    if (!value || typeof value !== 'object' || Array.isArray(value)) {
-      return value;
-    }
-    const copy = Object.fromEntries(
-      Object.entries(value).filter(
-        ([key, v]) =>
-          v !== null &&
-          !(keys.has(key) && typeof v === 'string' && v.trim() === '')
-      )
-    );
-    return copy;
-  };
   // Only items carry sets; a set is filtered without looking inside it.
   return items.map((item) => {
-    const copy = strip(item, WORKOUT_ITEM_KEYS) as Record<string, unknown>;
+    const copy = dropNotSetFields(item, WORKOUT_ITEM_KEYS) as Record<
+      string,
+      unknown
+    >;
     if (copy && Array.isArray(copy.sets)) {
-      copy.sets = copy.sets.map((set) => strip(set, WORKOUT_SET_KEYS));
+      copy.sets = copy.sets.map((set) =>
+        dropNotSetFields(set, WORKOUT_SET_KEYS)
+      );
     }
     return copy;
   });
@@ -863,6 +973,54 @@ function keepPresetKeys(items: unknown[]): unknown[] {
   });
 }
 
+function parseSetsInput(
+  raw: unknown,
+  options: { ignoreInvalidJson?: boolean } = {}
+):
+  | { ok: true; sets: ExerciseSetInput[] | undefined }
+  | { ok: false; error: string } {
+  if (raw === undefined || raw === null || raw === '') {
+    return { ok: true, sets: undefined };
+  }
+  let parsed: unknown = raw;
+  if (typeof raw === 'string') {
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      if (options.ignoreInvalidJson) return { ok: true, sets: undefined };
+      return {
+        ok: false,
+        error: ERRORS.VALIDATION('Invalid JSON format for sets'),
+      };
+    }
+  }
+  if (!Array.isArray(parsed)) {
+    return {
+      ok: false,
+      error: ERRORS.VALIDATION('sets must be a JSON array'),
+    };
+  }
+  if (parsed.length > EXERCISE_ENTRY_MAX_SETS) {
+    return {
+      ok: false,
+      error: ERRORS.VALIDATION(
+        `sets must contain at most ${EXERCISE_ENTRY_MAX_SETS} items`
+      ),
+    };
+  }
+  if (
+    parsed.some(
+      (item) => !item || typeof item !== 'object' || Array.isArray(item)
+    )
+  ) {
+    return {
+      ok: false,
+      error: ERRORS.VALIDATION('sets must be an array of objects'),
+    };
+  }
+  return { ok: true, sets: parsed as ExerciseSetInput[] };
+}
+
 function parsePresetExercises(
   raw: unknown
 ):
@@ -885,9 +1043,7 @@ function parsePresetExercises(
       error: ERRORS.VALIDATION('exercises must be a JSON array'),
     };
   }
-  const result = z
-    .array(presetExerciseSchema)
-    .safeParse(dropLogOnlyKeys(parsed));
+  const result = presetExerciseArraySchema.safeParse(dropLogOnlyKeys(parsed));
   if (!result.success) {
     return { ok: false, error: formatZodError(result.error) };
   }
@@ -918,12 +1074,39 @@ function exerciseDateRange(
     end_date?: string;
   },
   tz: string
-): { startDate: string; endDate: string } {
+): { startDate: string; endDate: string; error?: string } {
   const today = todayInZone(tz);
   const date = query.date || undefined;
   const startDate = date || query.start_date || today;
   const endDate = date || query.end_date || startDate;
-  return { startDate, endDate };
+  const error = toolDateRangeError(startDate, endDate, undefined, {
+    allowDeferred: false,
+  });
+  return error ? { startDate, endDate, error } : { startDate, endDate };
+}
+
+// Progress defaults to a year of history instead of a single day: a new
+// chat otherwise reports no progress for any exercise despite stored workouts.
+function exerciseProgressDateRange(
+  query: {
+    date?: string;
+    start_date?: string;
+    end_date?: string;
+  },
+  tz: string
+): { startDate: string; endDate: string; error?: string } {
+  const today = todayInZone(tz);
+  const date = query.date || undefined;
+  const endDate =
+    date || query.end_date || (query.start_date ? query.start_date : today);
+  const startDate =
+    date ||
+    query.start_date ||
+    addDays(endDate, -(MAX_TOOL_DATE_RANGE_DAYS - 1));
+  const error = toolDateRangeError(startDate, endDate, undefined, {
+    allowDeferred: false,
+  });
+  return error ? { startDate, endDate, error } : { startDate, endDate };
 }
 
 // Renders a row's bare-DATE entry_date as a calendar-day string for JSON
@@ -956,60 +1139,28 @@ const EXERCISE_SET_DROP: readonly string[] = [
   'completed_at',
   'started_at',
 ];
-// exercises catalog rows (sparky_list_exercises) — drop the redundant caller id
-// and audit columns; keep descriptive catalog fields.
-const EXERCISE_CATALOG_DROP: readonly string[] = [
-  'user_id',
-  'created_at',
-  'updated_at',
-  'created_by_user_id',
-  'updated_by_user_id',
-];
-
 interface ExerciseCatalogRow {
   id: string | number;
   name: string;
   category?: string | null;
-  primary_muscles?: string[] | null;
-  equipment?: string[] | null;
+  primary_muscles?: string[] | string | null;
+  secondary_muscles?: string[] | string | null;
+  equipment?: string[] | string | null;
   level?: string | null;
   mechanic?: string | null;
   calories_per_hour?: number | null;
   description?: string | null;
   is_custom?: boolean | null;
+  user_id?: string | null;
+  modality?: string | null;
   instructions?: string[] | string | null;
   images?: string[] | string | null;
-}
-
-interface ProjectedExercise {
-  id: string | number;
-  name: string;
-  category?: string | null;
-  muscle_groups?: string[] | null;
-  equipment?: string[] | null;
-  level?: string | null;
-  calories_per_hour?: number | null;
-  description?: string | null;
-  is_custom?: boolean | null;
-}
-
-interface DiaryEntryItem {
-  id: string | number;
-  name?: string;
-  type?: string;
-  duration_minutes?: number | null;
-  calories_burned?: number | null;
-  distance?: number | null;
-  avg_heart_rate?: number | null;
-  steps?: number | null;
-  notes?: string | null;
-  created_at?: string | Date;
-  sets?: ExerciseSetInput[];
-  activity_details?: { detail_type?: string; detail_data?: unknown }[];
-  preset_wod_score?: WodScoreDetail;
-  preset_location?: string;
-  exercises?: DiaryEntryItem[];
-  location?: string | null;
+  source?: string | null;
+  force?: string | null;
+  health_activity_type?: string | null;
+  load_convention?: string | null;
+  shared_with_public?: boolean | null;
+  source_id?: string | null;
 }
 
 interface WorkoutPresetListItem {
@@ -1020,24 +1171,117 @@ interface WorkoutPresetListItem {
   exercises: unknown[];
 }
 
-function projectExerciseEntry(row: Record<string, unknown>) {
-  return compactRecord(projectEntryDate(row), EXERCISE_ENTRY_DROP);
+// Synced rows carry long fractions (25.001942133903505 min). Four
+// significant digits keep 2.82 km and 0.004 km as they are; from 1000 up,
+// one decimal, so 12345.6 stays 12345.6.
+function roundFraction(value: unknown): unknown {
+  if (typeof value !== 'number' || Number.isInteger(value)) return value;
+  return Math.abs(value) >= 1000
+    ? Math.round(value * 10) / 10
+    : Number(value.toPrecision(4));
 }
 
-// The column set MCP's exercise search exposed; richer server rows are
-// projected down to it so the chat-visible output stays identical.
-function projectExercise(row: ExerciseCatalogRow): ProjectedExercise {
+function projectExerciseEntry(row: Record<string, unknown>) {
+  const entry = compactRecord(projectEntryDate(row), EXERCISE_ENTRY_DROP);
+  // The catalog fields only add something when they differ from the entry's
+  // own name and category.
+  if (entry.exercise_name_from_catalog === entry.exercise_name) {
+    delete entry.exercise_name_from_catalog;
+  }
+  if (entry.exercise_category_from_catalog === entry.category) {
+    delete entry.exercise_category_from_catalog;
+  }
+  for (const [key, value] of Object.entries(entry)) {
+    entry[key] = roundFraction(value);
+  }
+  return entry;
+}
+
+// Diary entries with what is stored on their session. The session's details go
+// on its first entry only, so they are not repeated for every exercise.
+function withSessions(
+  rows: Record<string, unknown>[],
+  sessions: ExerciseDiarySession[],
+  scores: ExerciseDiaryScore[]
+) {
+  const scoreOf = (matches: (score: ExerciseDiaryScore) => boolean) => {
+    const detail = findWodScore(scores.filter(matches));
+    return detail ? formatWodScore(detail) : undefined;
+  };
+  const shown = new Set<string>();
+  return rows.map((row) => {
+    const score = scoreOf((s) => s.exercise_entry_id === row.id);
+    const entry = {
+      ...projectExerciseEntry(row),
+      ...(score ? { score } : {}),
+    };
+    const session = sessions.find((s) => s.id === row.exercise_preset_entry_id);
+    if (!session) return entry;
+    const first = !shown.has(session.id);
+    shown.add(session.id);
+    return {
+      ...entry,
+      session_id: session.id,
+      ...(first
+        ? {
+            session: compactRecord({
+              name: session.name,
+              notes: session.notes,
+              location: session.location,
+              score: scoreOf((s) => s.exercise_preset_entry_id === session.id),
+            }),
+          }
+        : {}),
+    };
+  });
+}
+
+// Catalog fields the search rows and the details share.
+function projectExerciseAttributes(row: ExerciseCatalogRow) {
   return {
+    level: row.level,
+    force: row.force,
+    mechanic: row.mechanic,
+    modality: row.modality,
+    load_convention: row.load_convention,
+    health_activity_type: row.health_activity_type,
+    calories_per_hour: row.calories_per_hour,
+    description: row.description,
+    source: row.source,
+    is_custom: row.is_custom,
+    shared_with_public: row.shared_with_public,
+  };
+}
+
+// A search row: everything but the instructions, the images and the rest of a
+// long description, which sparky_get_exercise_details returns.
+function projectExercise(row: ExerciseCatalogRow) {
+  return compactRecord({
     id: row.id,
     name: row.name,
     category: row.category,
+    // Search rows carry these parsed into arrays.
     muscle_groups: row.primary_muscles,
+    secondary_muscles: row.secondary_muscles,
     equipment: row.equipment,
-    level: row.level,
-    calories_per_hour: row.calories_per_hour,
-    description: row.description,
-    is_custom: row.is_custom,
-  };
+    ...projectExerciseAttributes(row),
+    description: previewText(row.description),
+  });
+}
+
+// Filters match stored names letter for letter. The library uses the
+// canonical ones ("dumbbell"), a custom exercise may hold any spelling, so
+// "Dumbbells" is looked up both ways.
+function withCanonicalName(
+  names: string | string[] | undefined,
+  canonical: (name: string) => string
+): string[] | undefined {
+  const list = (Array.isArray(names) ? names : [names ?? '']).filter(
+    (name) => name.trim() !== ''
+  );
+  return list.length > 0
+    ? [...new Set(list.flatMap((name) => [name, canonical(name)]))]
+    : undefined;
 }
 
 // Full details for one exercise by id or name, projected to MCP's shape.
@@ -1087,7 +1331,13 @@ const ADAPTIVE_REASON_TEXT: Record<AdaptiveReason, string> = {
 
 function formatCoaching(
   result: WorkoutCoachingSignalsResponse,
-  targets: { id: string; name: string; mechanic: string | null }[]
+  targets: {
+    id: string;
+    name: string;
+    mechanic: string | null;
+    progressionMode?: string | null;
+  }[],
+  variationsOn: boolean
 ): string {
   const heading = '### Adaptive coaching';
   if (!result.adaptive_suggestions) {
@@ -1096,10 +1346,13 @@ function formatCoaching(
   const signals = new Map(result.signals.map((s) => [s.exercise_id, s]));
   const lines = targets.map((target) => {
     const signal = signals.get(target.id) ?? null;
-    const adjustment = decideAdaptiveAdjustment(signal);
+    const adjustment = adaptiveAdjustmentForMode(
+      decideAdaptiveAdjustment(signal),
+      target.progressionMode
+    );
     const notes: string[] = [];
     if (adjustment.reason) notes.push(ADAPTIVE_REASON_TEXT[adjustment.reason]);
-    if (shouldSuggestVariation(signal, target.mechanic)) {
+    if (variationsOn && shouldSuggestVariation(signal, target.mechanic)) {
       notes.push(
         'done in most recent workouts; consider a variation (suggest_alternatives)'
       );
@@ -1139,7 +1392,7 @@ const ALTERNATIVE_REASON_TEXT: Record<ExerciseAlternativeReason, string> = {
 function formatAlternatives(result: ExerciseAlternativesResponse): string {
   const heading = `### Alternatives to ${result.source.name}`;
   if (!result.rankable) {
-    return `${heading}\n\n${result.source.name} has no primary muscles recorded, so alternatives cannot be ranked. Use search_exercises instead.`;
+    return `${heading}\n\n${result.source.name} has no primary muscles recorded, so alternatives cannot be ranked. Use sparky_search_exercises instead.`;
   }
   if (result.alternatives.length === 0) {
     return `${heading}\n\nNo alternatives match these filters.`;
@@ -1163,6 +1416,111 @@ function formatAlternatives(result: ExerciseAlternativesResponse): string {
     ? ''
     : '\n\n_Free Exercise DB is unavailable right now, so only library exercises are listed._';
   return `${heading}\n\n${lines.join('\n')}${note}`;
+}
+
+// Muscle and equipment names as the exercise editors store them: canonical
+// when the name is one or a synonym of one ("Pull-up bar" is "body only"),
+// otherwise as typed. Repeats are dropped, case ignored.
+function resolveNames(
+  values: readonly string[] | undefined,
+  resolve: (value: string) => string
+): string[] | undefined {
+  if (values === undefined) return undefined;
+  const seen = new Set<string>();
+  const names: string[] = [];
+  for (const value of values) {
+    const name = resolve(value);
+    if (!name || seen.has(name.toLowerCase())) continue;
+    seen.add(name.toLowerCase());
+    names.push(name);
+  }
+  return names;
+}
+
+interface ExerciseMetadataInput {
+  primary_muscles?: string[];
+  secondary_muscles?: string[];
+  equipment?: string[];
+}
+
+function resolveExerciseMetadata(args: ExerciseMetadataInput) {
+  return {
+    primary_muscles: resolveNames(
+      args.primary_muscles,
+      resolveCanonicalOrCustomMuscle
+    ),
+    secondary_muscles: resolveNames(
+      args.secondary_muscles,
+      resolveCanonicalOrCustomMuscle
+    ),
+    equipment: resolveNames(args.equipment, resolveCanonicalOrCustomEquipment),
+  };
+}
+
+// Says which names were kept as typed: such a muscle counts nowhere, and
+// only an own bar or machine name is expected among the equipment.
+function customNamesNote(metadata: ExerciseMetadataInput): string {
+  const muscles = [
+    ...(metadata.primary_muscles ?? []),
+    ...(metadata.secondary_muscles ?? []),
+  ].filter((name) => !isCanonicalMuscle(name));
+  const equipment = (metadata.equipment ?? []).filter(
+    (name) => !isCanonicalEquipment(name)
+  );
+  const notes: string[] = [];
+  if (muscles.length > 0) {
+    notes.push(
+      ` Kept as written, not a known muscle: ${muscles.join(', ')}. training_review and suggest_alternatives only count the known muscle names.`
+    );
+  }
+  if (equipment.length > 0) {
+    notes.push(
+      ` Kept as written, not standard equipment: ${equipment.join(', ')} (fine for the user's own named bar or machine).`
+    );
+  }
+  return notes.join('');
+}
+
+function describeMetadata(row: ExerciseCatalogRow): string {
+  const list = (value: unknown) => safeParseJson(value).join(', ') || 'none';
+  return `Primary muscles: ${list(row.primary_muscles)}; secondary: ${list(row.secondary_muscles)}; equipment: ${list(row.equipment)}.`;
+}
+
+// The muscle names in a stored list; a legacy `[null]` holds none.
+function muscleNames(value: unknown): string[] {
+  return safeParseJson(value).filter(
+    (muscle): muscle is string =>
+      typeof muscle === 'string' && muscle.trim() !== ''
+  );
+}
+
+// Close-named exercises that have muscles, for an exercise created without
+// any: the model can copy their muscles or use one of them instead.
+async function similarExercisesWithMuscles(
+  userId: string,
+  name: string,
+  createdId: string
+): Promise<string> {
+  const search = cachedExerciseSearch(userId);
+  // Left out before matching, so the word-by-word search still runs when the
+  // full name finds only the new exercise or ones without muscles.
+  const withMuscles: ExerciseSearch = async (term) =>
+    (await search(term)).filter(
+      (row) =>
+        String(row.id) !== createdId &&
+        muscleNames((row as ExerciseCatalogRow).primary_muscles).length > 0
+    );
+  const rows = (await closeExerciseMatches(
+    name,
+    withMuscles
+  )) as ExerciseCatalogRow[];
+  const similar = rows
+    .slice(0, 3)
+    .map(
+      (row) =>
+        `"${row.name}" (ID: ${row.id}): ${muscleNames(row.primary_muscles).join(', ')}`
+    );
+  return similar.length > 0 ? ` Similar exercises: ${similar.join('; ')}.` : '';
 }
 
 async function getExerciseDetails(
@@ -1191,11 +1549,12 @@ async function getExerciseDetails(
     name: row.name,
     category: row.category,
     muscle_groups: safeParseJson(row.primary_muscles),
+    secondary_muscles: safeParseJson(row.secondary_muscles),
     equipment: safeParseJson(row.equipment),
-    level: row.level,
-    calories_per_hour: row.calories_per_hour,
-    description: row.description,
-    is_custom: row.is_custom,
+    ...projectExerciseAttributes(row),
+    source_id: row.source_id,
+    // update_exercise and merge_exercises only change the user's own.
+    own: row.user_id === userId && actorUserIdFor(userId) === userId,
     instructions: safeParseJson(row.instructions),
     images: safeParseJson(row.images),
   };
@@ -1278,8 +1637,11 @@ async function getExerciseProgress(
     end_date?: string;
     limit?: number;
     offset?: number;
-  }
+  },
+  tz: string
 ): Promise<PaginatedResult<ProgressDay>> {
+  const range = exerciseProgressDateRange(params, tz);
+  if (range.error) throw new ValidationError(range.error);
   let exerciseId = params.exercise_id;
   if (!exerciseId && params.exercise_name) {
     const exercise = await findExerciseByExactName(
@@ -1293,8 +1655,8 @@ async function getExerciseProgress(
   const entries = await exerciseService.getExerciseProgressData(
     userId,
     exerciseId,
-    params.start_date || '1970-01-01',
-    params.end_date || '9999-12-31'
+    range.startDate,
+    range.endDate
   );
 
   // Repository rows arrive in entry_date ASC order; the Map keeps it.
@@ -1302,6 +1664,9 @@ async function getExerciseProgress(
   const countedByDate = new Map<string, ExerciseSetInput[]>();
   const notesByDate = new Map<string, string[]>();
   const e1rmByDate = new Map<string, number>();
+  // How many times each set's weight x reps counts toward volume: the entry's
+  // load convention and the set's side (volumeMultiplier in @workspace/shared).
+  const volumeFactor = new WeakMap<ExerciseSetInput, number>();
   for (const entry of entries) {
     const sets: ExerciseSetInput[] = entry.sets ?? [];
     if (sets.length === 0) continue;
@@ -1355,6 +1720,7 @@ async function getExerciseProgress(
       if (e1rm > (e1rmByDate.get(key) ?? 0)) e1rmByDate.set(key, e1rm);
     }
     for (const s of sets) {
+      volumeFactor.set(s, volumeMultiplier(entry.load_convention, s.side));
       if (isSet(s.weight)) {
         day.max_weight = isSet(day.max_weight)
           ? Math.max(day.max_weight, weightOf(s))
@@ -1364,7 +1730,9 @@ async function getExerciseProgress(
         day.max_reps = isSet(day.max_reps)
           ? Math.max(day.max_reps, repsOf(s))
           : repsOf(s);
-        day.total_volume = (day.total_volume ?? 0) + repsOf(s) * weightOf(s);
+        day.total_volume =
+          (day.total_volume ?? 0) +
+          repsOf(s) * weightOf(s) * (volumeFactor.get(s) ?? 1);
       }
       if (counts && repsOf(s) > 0) countedByDate.get(key)!.push(s);
     }
@@ -1376,7 +1744,10 @@ async function getExerciseProgress(
     const working = counted.filter((s) => !isWarmupSetType(s.set_type));
     day.working_sets = working.length;
     day.working_volume = round1(
-      working.reduce((sum, s) => sum + weightOf(s) * repsOf(s), 0)
+      working.reduce(
+        (sum, s) => sum + weightOf(s) * repsOf(s) * (volumeFactor.get(s) ?? 1),
+        0
+      )
     );
     const top = pickTopSet(working.length > 0 ? working : counted);
     if (top) {
@@ -1401,21 +1772,13 @@ async function getExerciseProgress(
   );
 }
 
-// The library row the edit actions read. Array columns may still be JSON text.
+// The library row the edit actions read. images may still be JSON text.
 interface EditableExerciseRow {
   id: string;
   name: string;
   category?: string | null;
   calories_per_hour?: number | string | null;
-  description?: string | null;
   modality?: string | null;
-  equipment?: unknown;
-  primary_muscles?: unknown;
-  secondary_muscles?: unknown;
-  instructions?: unknown;
-  level?: string | null;
-  force?: string | null;
-  mechanic?: string | null;
   images?: unknown;
   user_id?: string | null;
   shared_with_public?: boolean | null;
@@ -1521,73 +1884,6 @@ async function resolveOwnedExercise(
   return resolved;
 }
 
-type ExerciseEditField =
-  | 'name'
-  | 'category'
-  | 'calories_per_hour'
-  | 'description'
-  | 'equipment'
-  | 'primary_muscles'
-  | 'secondary_muscles'
-  | 'instructions'
-  | 'modality'
-  | 'level'
-  | 'force'
-  | 'mechanic';
-
-const EXERCISE_LIST_FIELDS: readonly ExerciseEditField[] = [
-  'equipment',
-  'primary_muscles',
-  'secondary_muscles',
-  'instructions',
-];
-
-type ExerciseFieldValue = string | number | string[] | null;
-
-function currentExerciseField(
-  row: EditableExerciseRow,
-  field: ExerciseEditField
-): ExerciseFieldValue {
-  if (EXERCISE_LIST_FIELDS.includes(field)) {
-    return safeParseJson(row[field]);
-  }
-  if (field === 'calories_per_hour') return numberOrNull(row.calories_per_hour);
-  return (row[field] as string | null | undefined) ?? null;
-}
-
-function formatExerciseFieldValue(value: ExerciseFieldValue): string {
-  if (Array.isArray(value)) return value.length ? value.join(', ') : '(none)';
-  if (value === null || value === '') return '(none)';
-  return String(value);
-}
-
-interface ExerciseFieldChange {
-  field: ExerciseEditField;
-  before: ExerciseFieldValue;
-  after: ExerciseFieldValue;
-}
-
-function formatFieldChanges(changes: ExerciseFieldChange[]): string {
-  return changes
-    .map(
-      (c) =>
-        `- ${c.field}: ${formatExerciseFieldValue(c.before)} → ${formatExerciseFieldValue(c.after)}`
-    )
-    .join('\n');
-}
-
-function toTagList(value: string | string[]): string[] {
-  const items = Array.isArray(value) ? value : splitCommaList(value);
-  return items.map((item) => item.trim()).filter(Boolean);
-}
-
-// Instruction steps are sentences that contain commas, so a string is split
-// on newlines only.
-function toStepList(value: string | string[]): string[] {
-  const items = Array.isArray(value) ? value : value.split(/\r?\n/);
-  return items.map((item) => item.trim()).filter(Boolean);
-}
-
 function formatKcal(value: number): string {
   return `${Math.round(value * 10) / 10} kcal`;
 }
@@ -1622,7 +1918,11 @@ function describeImageDownloadFailure(error: unknown): string | null {
   }
   const message = error instanceof Error ? error.message : String(error);
   const name = error instanceof Error ? error.name : '';
-  if (name === 'TimeoutError' || name === 'AbortError') {
+  if (
+    name === 'TimeoutError' ||
+    name === 'AbortError' ||
+    /deadline exceeded|download aborted/.test(message)
+  ) {
     return 'The image server took too long to respond.';
   }
   if (/exceeds maximum size/.test(message)) {
@@ -1647,19 +1947,50 @@ function describeImageDownloadFailure(error: unknown): string | null {
 }
 
 // Standalone domain tools.
-const exerciseDateRangeSchema = z.object({
-  date: optionalDateSchema,
-  start_date: optionalDateSchema,
-  end_date: optionalDateSchema,
-});
+interface DateRangeArgs {
+  date?: string;
+  start_date?: string;
+  end_date?: string;
+}
+
+export const exerciseDateRangeSchema = z
+  .object({
+    date: optionalDateSchema,
+    start_date: optionalDateSchema,
+    end_date: optionalDateSchema,
+  })
+  .superRefine((value: DateRangeArgs & { latest?: boolean }, ctx) => {
+    if (value.date || !value.start_date || !value.end_date) return;
+    // latest reads one page however long the range is.
+    const error = toolDateRangeError(
+      value.start_date,
+      value.end_date,
+      value.latest ? Infinity : undefined
+    );
+    if (error) {
+      ctx.addIssue({ code: 'custom', path: ['end_date'], message: error });
+    }
+  });
 
 const exercisePaginationSchema = z.object({
-  limit: z.number().int().min(1).max(500).optional(),
-  offset: z.number().int().min(0).optional(),
+  limit: pageNumber(z.number().int().min(1).max(500)),
+  offset: pageNumber(z.number().int().min(0)),
 });
 
-const listExercisesSchema = exercisePaginationSchema.extend({
-  search: z.string().optional(),
+const exerciseDiarySchema = exerciseDateRangeSchema.extend({
+  latest: flagSchema.describe(
+    'true returns the newest entries first, across all dates unless dates are given.'
+  ),
+  // Above MAX_PAGE_SIZE is clamped by normalizePagination, as elsewhere.
+  limit: pageNumber(z.number().int().min(1)).describe(
+    `Entries per page, a whole number. Default ${DEFAULT_PAGE_SIZE}, at most ${MAX_PAGE_SIZE}.`
+  ),
+  offset: pageNumber(z.number().int().min(0)).describe(
+    'Entries to skip, a whole number: next_offset from the previous page.'
+  ),
+  include_daily_energy: flagSchema.describe(
+    'Also list the daily "Active Calories" summary a watch or health app syncs. Default false.'
+  ),
 });
 
 const getExerciseDetailsSchema = z.object({
@@ -1667,57 +1998,71 @@ const getExerciseDetailsSchema = z.object({
   exercise_name: z.string().optional(),
 });
 
-const searchExercisesSchema = exercisePaginationSchema.extend({
-  query: z.string().min(1),
-  muscle_group: z.string().optional(),
-  equipment: z.string().optional(),
-});
-
-const recentExerciseEntriesSchema = z.object({
-  limit: z.number().int().min(1).max(200).optional(),
+const searchExercisesSchema = z.object({
+  query: z
+    .string()
+    .optional()
+    .describe('Name or part of it. Leave out to browse all exercises.'),
+  muscle_group: z
+    .string()
+    .optional()
+    .describe(`Primary or secondary muscle: ${CANONICAL_MUSCLES.join(', ')}`),
+  equipment: z
+    .preprocess(
+      splitNameList,
+      z.array(z.string().trim().min(1).max(100)).max(20).optional()
+    )
+    .describe(
+      `One name, or a list for any of them: ${CANONICAL_EQUIPMENT.join(', ')}`
+    ),
+  limit: pageNumber(z.number().int().min(1)).describe(
+    `Default ${DEFAULT_PAGE_SIZE}, at most ${MAX_PAGE_SIZE}.`
+  ),
+  offset: pageNumber(z.number().int().min(0)).describe(
+    'next_offset from the previous page.'
+  ),
 });
 
 const exerciseUsageSchema = exerciseDateRangeSchema
-  .merge(exercisePaginationSchema)
+  .safeExtend(exercisePaginationSchema.shape)
   .extend({
     exercise_id: z.string().min(1),
   });
 
 const exerciseProgressSchema = exerciseDateRangeSchema
-  .merge(exercisePaginationSchema)
+  .safeExtend(exercisePaginationSchema.shape)
   .extend({
     exercise_id: z.string().optional(),
     exercise_name: z.string().optional(),
   });
 
 export function buildExerciseTools(userId: string, tz: string) {
-  return {
+  const tools = {
     sparky_manage_exercise: tool({
-      description: `Fitness tracking: search exercises, log workouts with sets, manage workout presets and interval/WOD formats.
+      description: `Fitness tracking: create exercises, log workouts with sets, manage workout presets and interval/WOD formats. To find exercises use sparky_search_exercises; for one exercise's muscles, equipment, instructions or own flag, sparky_get_exercise_details; for the diary, sparky_get_exercise_diary; for history of one exercise, sparky_get_exercise_progress.
 
 Actions:
-- search_exercises(searchTerm, muscleGroup?, equipment?, limit?, offset?)
-- create_exercise(name, category?, calories_per_hour?, description?, modality?:weight_reps|reps_only|bodyweight_reps|weight_duration|weight_distance|duration|duration_distance, health_activity_type?)
+- create_exercise(name, category?, calories_per_hour?, description?, modality?:weight_reps|reps_only|bodyweight_reps|weight_duration|weight_distance|duration|duration_distance, force?:pull|push|static, level?:beginner|intermediate|expert, mechanic?:isolation|compound, health_activity_type?, primary_muscles?, secondary_muscles?, equipment?, instructions?, images?, shared_with_public?) — use category Mobility for stretches and mobility drills, then log them by exercise_id. force/level/mechanic are closed lists (case-insensitive, stored lowercase) and muscles/equipment are canonicalised to the app's taxonomy. primary_muscles, secondary_muscles and equipment take an array or a comma-separated string; instructions takes an array or newline-separated text; images takes an array of URLs or local paths. Always set primary_muscles (and equipment): training_review and suggest_alternatives skip an exercise without them. Muscle names: ${CANONICAL_MUSCLES.join(', ')}. Equipment: ${CANONICAL_EQUIPMENT.join(', ')}. Returns the ID; an existing exercise of that name is returned instead and left unchanged.
+- search_free_exercise_db(searchTerm, muscleGroup?, equipment?, limit?, offset?) — searches the Free Exercise DB library (read-only) and returns each hit's name, category, muscles, equipment, level/force/mechanic and its ID
+- import_free_exercise_db(free_exercise_db_id) — imports that Free Exercise DB sheet as the user's own exercise, filling every field (muscles, equipment, force/level/mechanic, instructions, images); idempotent, re-importing returns the existing copy
+- update_exercise(exercise_id?|exercise_name?, name?, category?, calories_per_hour?, description?, modality?, health_activity_type?, primary_muscles?, secondary_muscles?, equipment?, force?, level?, mechanic?, instructions?, images?, shared_with_public?) — changes the user's own exercise; fields left out stay as they are, a list replaces the stored one ([] clears it), and health_activity_type null sets it back to automatic. Logged entries without muscles take the new ones. Library and shared exercises can't be edited: duplicate_exercise first.
+- merge_exercises(keep_exercise_id, remove_exercise_ids) — folds duplicates (e.g. "Deadlift" and "Deadlift (Barbell)") into keep_exercise_id: their diary entries with sets, workout preset items and workout plan items move to it, the moved entries take its name so progress and personal records show one series, and the duplicates are deleted. keep_exercise_id may be the user's own or a library exercise; only the user's own, non-public exercises can be removed, and not one a family member used in their own account. Up to 20 ids. Not in a family member's account. No undo: show the user what will be merged and get a yes first.
 - duplicate_exercise(exercise_id?|exercise_name?, name?) — copies any visible exercise (own, System or public) into a new private custom exercise, e.g. to make a variation; name defaults to "<original> (copy)"
 - log_exercise(entry_date, exercise_id?|exercise_name?, duration_minutes?, calories_burned?, notes?, distance?, avg_heart_rate?, steps?, sets?:JSON string or array of [{reps,weight,duration,distance,rest_time,set_type,rpe,rir,notes}]) — distance/avg_heart_rate/steps are for cardio; rpe is effort 0-10, rir is reps in reserve (0 = failure). Returns the new entry_id
 - log_workout(exercises, entry_date?, entry_time?, name?, notes?, location?, create_if_missing?) — logs a whole session in one call; prefer it over several log_exercise calls. The session is logged whole or not at all: an exercise_name needs a matching name (case, punctuation and English plural -s ignored), otherwise nothing is logged and the reply names each problem item, with close matches when there are any (create_if_missing=true creates it as a custom exercise instead, except when logging for a family member). name defaults to "Workout", notes is the session note. Returns the session ID and each exercise's entry_id in input order.
-- list_exercise_diary(entry_date) — returns diary entries with sets and WOD scores
 - get_workout_presets() — lists saved workout presets with format and exercise counts
 - get_workout_preset(preset_id?|preset_name?) — full detail for one preset: format, time cap, every exercise's ID, its sets, its superset_group, and its progression and ramp_increment settings. Call this BEFORE update_workout_preset so you know the current exercise list. preset_name resolves own or family-shared presets only; public presets must use preset_id.
 - log_workout_preset(entry_date, preset_id?|preset_name?, location?, wod_score?:{score_type:time|rounds_reps|total_reps|completion, rounds_completed?, reps_completed?, elapsed_seconds?, status?:rx|scaled, scaling_notes?}) — location is an optional gym name for the session. preset_name is own or family-shared only; public presets must use preset_id. wod_score is only for non-standard formats; the preset's format and time cap are copied onto the score. Typical score_type: AMRAP → rounds_reps; For Time → time (rounds_reps if the cap was hit); EMOM/Tabata/Interval → completion or total_reps.
 - update_exercise_entry(entry_id, entry_date?, duration_minutes?, calories_burned?, notes?, distance?, avg_heart_rate?, steps?, sets?) — only the provided fields change; sets, when provided, replace all existing sets
 - delete_exercise_entry(entry_id)
-- get_exercise_details(exercise_id?|exercise_name?) — includes the exercise's images as "[index] path"
-- update_exercise(exercise_id?|exercise_name?, confirmed, name?, category?, calories_per_hour?, description?, equipment?, primary_muscles?, secondary_muscles?, instructions? (array or one step per line), modality?, level?, force?, mechanic?) — edits a library exercise the user OWNS (System, public and family-shared exercises are refused; offer duplicate_exercise instead). equipment and muscle lists replace the current list (comma-separated). If several exercises share the name, the tool lists them and changes nothing; ask which one and retry with exercise_id. Without confirmed=true it returns a before/after preview and changes nothing. Never changes logged diary entries.
 - delete_exercise(exercise_id?|exercise_name?, confirmed, delete_mode?:hide|delete|delete_with_history, confirm_delete_history?) — removes a library exercise the user OWNS. Default mode is delete: the library row goes and logged diary entries are kept. hide only stops it showing in search. delete_with_history also permanently deletes the user's diary entries for it and additionally needs confirm_delete_history=true. Without confirmed=true it returns a preview with usage counts and changes nothing.
 - sync_exercise_entries(exercise_id, confirmed, recompute_calories?) — copies the exercise's current name, calories per hour and modality onto the user's own diary entries for it. Without confirmed=true it returns a preview (entry count, calorie total before → after) and changes nothing. recompute_calories=true also sets calories burned to calories_per_hour × duration, but only for entries with a duration and no measured, device-synced or linked calories; those keep their value. Usually run after update_exercise, as a separate step the user agrees to.
 - add_exercise_image(exercise_id, url, confirmed) — downloads a PNG, JPEG, GIF or WebP image (up to 10 MB) from a public http(s) URL and adds it to an exercise the user owns. Private or internal addresses are refused. Without confirmed=true nothing is downloaded.
-- remove_exercise_image(exercise_id, path?|index?, confirmed) — removes one image reference (index and path from get_exercise_details) from an exercise the user owns; the file itself is kept. Without confirmed=true it returns a preview.
-- create_workout_preset(name, exercises, description?, is_public?, workout_format?, time_cap_seconds?) — exercises: array or JSON string of [{exercise_id, sets?:[{reps,weight,duration,distance,rest_time,set_type,notes}], superset_group?, progression_mode?, rep_goal?, increment_type?, increment_value?, equipment_brand?, ramp_increment?, failures_allowed?, deload_percent?, amrap_bonus_reps?, amrap_bonus_multiplier?}]; items sharing the same superset_group are grouped as a superset; progression_mode/rep_goal/increment_type/increment_value (kg for weight) are between-session overload; ramp_increment (kg, may be negative) pre-fills each successive working set that much heavier within one session — e.g. "+10 lb per set" is 4.54 — distinct from between-session progression
+- remove_exercise_image(exercise_id, path?|index?, confirmed) — removes one image reference (index and path as listed by sparky_get_exercise_details; pass path without the "[index] " prefix) from an exercise the user owns; the file itself is kept. Without confirmed=true it returns a preview.
+- create_workout_preset(name, exercises, description?, is_public?, workout_format?, time_cap_seconds?) — exercises: array or JSON string of [{exercise_id, sets?:[{reps,weight,duration,distance,rest_time,set_type,notes}], superset_group?, progression_mode?, rep_goal?, increment_type?, increment_value?, equipment_brand?, ramp_increment?, failures_allowed?, deload_percent?, amrap_bonus_reps?, amrap_bonus_multiplier?, rep_range_min?, rep_step?}]; items sharing the same superset_group are grouped as a superset; progression_mode/rep_goal/increment_type/increment_value (kg for weight) are between-session overload; ramp_increment (kg, may be negative) pre-fills each successive working set that much heavier within one session — e.g. "+10 lb per set" is 4.54 — distinct from between-session progression
 - update_workout_preset(preset_id, confirmed, name?, description?, is_public?, workout_format?, time_cap_seconds?, exercises?) — only the provided fields change; exercises, when provided, REPLACES the entire exercise list (same shape as create_workout_preset), so call get_workout_preset first and include every exercise that should remain, not just the ones being changed. Progression and ramp fields left out on an exercise keep their current values; send null to clear one. confirmed=true is required to apply; without it the tool returns a prompt and does not change anything. Get the user's go-ahead first, especially if YOU decided what to change (e.g. "review my workouts and improve them").
 - delete_workout_preset(preset_id, confirmed) — permanently deletes the preset. confirmed=true is required; without it the tool returns a prompt and does not delete. Confirm with the user first.
-- get_exercise_progress(exercise_id?|exercise_name?, start_date?, end_date?, limit?, offset?) — returns paginated performance history per day. ${EXERCISE_PROGRESS_FIELDS}
-- rate_workout(entry_id, scope?:session|exercise, difficulty?:too_easy|just_right|too_hard, pain?, pain_note?) — records how a logged workout felt; entry_id is any exercise entry ID from list_exercise_diary (scope=session rates its whole workout, scope=exercise just that exercise). Only the fields given change: omitted fields keep what is already recorded (difficulty=null clears it, pain=false clears pain and its note). Adaptive suggestions learn from it: pain makes that exercise lighter next time, never heavier. Only workouts logged as sessions (log_workout, presets, live workouts) can be rated.
+- rate_workout(entry_id, scope?:session|exercise, difficulty?:too_easy|just_right|too_hard, pain?, pain_note?) — records how a logged workout felt; entry_id is any exercise entry ID from sparky_get_exercise_diary (scope=session rates its whole workout, scope=exercise just that exercise). Only the fields given change: omitted fields keep what is already recorded (difficulty=null clears it, pain=false clears pain and its note). Adaptive suggestions learn from it: pain makes that exercise lighter next time, never heavier. Only workouts logged as sessions (log_workout, presets, live workouts) can be rated.
 - get_workout_coaching(exercise_id?|exercise_name?|preset_id?|preset_name?) — how the next session's suggestions will adapt to recent feedback for one exercise or every exercise in a preset, with the reason for each (lighter after pain, hold after "too hard", a step up after "too easy" twice, variation hints). Changes are suggestions the user can decline in the app.
 - suggest_alternatives(exercise_id?|exercise_name?, alternative_mode?:similar|different_equipment, equipment?, avoid_muscles?, limit?) — ranked substitutes that train the same primary muscles, with the reason for each. Use for "what can I do instead of X", a busy machine, missing equipment (equipment = comma-separated list of what they have), or an injury (avoid_muscles, or alternative_mode=different_equipment). Results marked "Free Exercise DB" are not in the user's library yet; they can add one from exercise search in the app.
 
@@ -1731,7 +2076,7 @@ Workout formats (workout_format, default standard) drive the in-app timer:
 
 For personal records, stalled lifts and sessions per week, use sparky_get_exercise_stats (personal_records, training_review).`,
       inputSchema: manageExerciseInput,
-      execute: async (rawArgs) => {
+      execute: async (rawArgs, options): Promise<string> => {
         const normalized = normalizeActionArgs(
           rawArgs,
           tz,
@@ -1753,7 +2098,7 @@ For personal records, stalled lifts and sessions per week, use sparky_get_exerci
             // unless preset-only fields say otherwise.
             if (
               args.exercises &&
-              args.entry_date &&
+              (args.entry_date || args.date) &&
               !args.preset_name &&
               !args.workout_format &&
               !args.time_cap_seconds &&
@@ -1778,12 +2123,23 @@ For personal records, stalled lifts and sessions per week, use sparky_get_exerci
             if (args.start_date || args.end_date) {
               return 'get_exercise_progress';
             }
-            if (args.entry_date) {
-              return 'list_exercise_diary';
-            }
             return 'list_exercise_diary'; // fallback
           }
         ) as Record<string, unknown>;
+        // A call without an action can still mean a read that now has its own
+        // tool.
+        const moved = resolveRemovedToolCall(
+          'sparky_manage_exercise',
+          normalized,
+          { onlyKnownArgs: true }
+        );
+        if (moved) return runTool(tools, moved, options);
+        const unclear = removedActionError(
+          'sparky_manage_exercise',
+          normalized.action,
+          VALID_ACTIONS
+        );
+        if (unclear) return unclear;
 
         // A blank session name, notes or location means "not set", as on
         // items and sets.
@@ -1796,56 +2152,34 @@ For personal records, stalled lifts and sessions per week, use sparky_get_exerci
           }
         }
 
-        // Default missing entry_date to today's date string for logging actions.
-        // If a date arrived under a cross-action key (start_date / end_date
-        // belong to get_exercise_progress), the intended meaning for a
-        // date-consuming action (logging or entry update) is unambiguous:
-        // remap a single misfiled date to entry_date (mirrors foodTools).
-        // When BOTH are present the meaning is ambiguous — do NOT default to
-        // today (that would silently file the entry on the wrong day). For
-        // log actions entry_date is then reported missing by validation; for
-        // update_exercise_entry the dates are kept OUT of the salvage so the
-        // unrecognized-key error surfaces instead of the entry silently not
-        // moving (maintainer review on #3341).
-        const dateRemapActions = [
+        // A day under a key no action here reads becomes entry_date (mirrors
+        // foodTools). Different days are refused: defaulting to today would
+        // file the entry on the wrong day, and dropping them would leave an
+        // updated entry silently unmoved (maintainer review on #3341).
+        const logActions = [
           'log_exercise',
           'log_workout_preset',
           'log_workout',
-          'update_exercise_entry',
         ];
-        let ambiguousMisfiledDates = false;
-        if (
-          normalized.entry_date === undefined &&
-          typeof normalized.action === 'string' &&
-          dateRemapActions.includes(normalized.action)
-        ) {
-          const misfiledDates = [normalized.start_date, normalized.end_date];
-          const supplied = misfiledDates.filter(
-            (d) => typeof d === 'string' && d.length > 0
-          );
-          if (supplied.length === 1) {
-            normalized.entry_date = supplied[0];
-            delete normalized.start_date;
-            delete normalized.end_date;
-            log(
-              'info',
-              `[exerciseTools] Remapped misfiled date '${supplied[0]}' to entry_date for ${normalized.action}`
-            );
-          } else if (supplied.length === 2) {
-            ambiguousMisfiledDates = true;
-          } else if (
-            normalized.action === 'log_exercise' ||
-            normalized.action === 'log_workout_preset' ||
-            normalized.action === 'log_workout'
-          ) {
-            normalized.entry_date = todayInZone(tz);
-          }
+        const isLogAction = logActions.includes(String(normalized.action));
+        if (isLogAction || normalized.action === 'update_exercise_entry') {
+          const conflict = moveDayToEntryDate(normalized, [
+            'date',
+            'start_date',
+            'end_date',
+          ]);
+          if (conflict) return conflict;
+        }
+        if (isLogAction && normalized.entry_date === undefined) {
+          normalized.entry_date = todayInZone(tz);
         }
 
         if (
           normalized.action === 'create_workout_preset' ||
           normalized.action === 'update_workout_preset'
         ) {
+          // Refused below like entry_date: the call may mean a session.
+          moveDayToEntryDate(normalized, ['date']);
           const raw = normalized.exercises;
           // A JSON string is left as is: parsePresetExercises decodes it and
           // drops the log-only keys. Re-encoding it here would turn a decoded
@@ -1858,9 +2192,9 @@ For personal records, stalled lifts and sessions per week, use sparky_get_exerci
         let parsed = manageExerciseSchema.safeParse(normalized);
         if (!parsed.success) {
           // Small-model salvage: models bleed fields across actions (e.g.
-          // confirmed / start_date / end_date, which the flat input schema
-          // publishes for update/delete_workout_preset and
-          // get_exercise_progress, echoed onto create_workout_preset).
+          // confirmed, which the flat input schema publishes for
+          // update/delete_workout_preset, or start_date / end_date, echoed onto
+          // create_workout_preset).
           // Only root-level unrecognized keys are considered, and only keys
           // that are safe to discard are dropped: flags/dates the action
           // simply doesn't consume. Data-bearing keys (e.g. a top-level
@@ -1872,11 +2206,7 @@ For personal records, stalled lifts and sessions per week, use sparky_get_exerci
           );
           const droppableKeys = badRootKeys.filter(
             (key) =>
-              (SAFE_DISCARD_KEYS.has(key) &&
-                !(
-                  ambiguousMisfiledDates &&
-                  (key === 'start_date' || key === 'end_date')
-                )) ||
+              SAFE_DISCARD_KEYS.has(key) ||
               PER_ACTION_DISCARD_KEYS[normalized.action as string]?.has(key)
           );
           if (droppableKeys.length > 0) {
@@ -1894,58 +2224,359 @@ For personal records, stalled lifts and sessions per week, use sparky_get_exerci
         const args: ManageExerciseInput = parsed.data;
         try {
           switch (args.action) {
-            case 'search_exercises': {
+            case 'create_exercise': {
+              const metadata = resolveExerciseMetadata(args);
+              const given =
+                metadata.primary_muscles !== undefined ||
+                metadata.secondary_muscles !== undefined ||
+                metadata.equipment !== undefined;
+              // An exercise that already has the name (case ignored) is
+              // reused, not created again.
+              const existing = (await findExerciseByExactName(
+                userId,
+                args.name
+              )) as ExerciseCatalogRow | undefined;
+              if (existing) {
+                const hint = !given
+                  ? ''
+                  : existing.user_id === userId
+                    ? actorUserIdFor(userId) === userId
+                      ? ' Nothing was changed on it: use update_exercise to set its muscles or equipment.'
+                      : ' Nothing was changed on it: only the account owner can edit its muscles or equipment.'
+                    : " It is not the user's own (a library or shared exercise) and was not changed: log it by this ID, or duplicate_exercise for an own copy to edit.";
+                return formatConfirmation(
+                  `Exercise "${existing.name}" already exists (ID: ${existing.id}); nothing was created.${hint}`
+                );
+              }
+              const exercise = await exerciseService.createExercise(userId, {
+                name: args.name,
+                category: args.category || 'custom',
+                calories_per_hour: args.calories_per_hour || 300,
+                description: args.description || null,
+                modality: args.modality,
+                health_activity_type: args.health_activity_type,
+                ...(metadata.primary_muscles && {
+                  primary_muscles: metadata.primary_muscles,
+                }),
+                ...(metadata.secondary_muscles && {
+                  secondary_muscles: metadata.secondary_muscles,
+                }),
+                ...(metadata.equipment && { equipment: metadata.equipment }),
+                // Omitted attributes stay undefined, exactly like modality
+                // above: the repository writes NULL for them, which is what a
+                // bare creation used to do.
+                force: args.force,
+                level: args.level,
+                mechanic: args.mechanic,
+                instructions: args.instructions,
+                images: args.images,
+                is_custom: true,
+                shared_with_public: args.shared_with_public ?? false,
+                source: 'manual',
+              });
+              const noMuscles =
+                (metadata.primary_muscles ?? []).length === 0
+                  ? ` No primary muscles set, so its sets don't count toward muscle coverage in training_review and suggest_alternatives can't match on it until update_exercise sets primary_muscles.${await similarExercisesWithMuscles(userId, args.name, String(exercise.id)).catch(() => '')}`
+                  : '';
+              return formatConfirmation(
+                `Exercise "${exercise.name}" created (ID: ${exercise.id}).${noMuscles}${customNamesNote(metadata)}`
+              );
+            }
+
+            case 'update_exercise': {
+              // Only the account owner edits the library: row-level security
+              // refuses a delegate's change to the owner's exercises.
+              if (actorUserIdFor(userId) !== userId) {
+                return ERRORS.OWN_ACCOUNT_ONLY();
+              }
+              if (!args.exercise_id && !args.exercise_name) {
+                return ERRORS.VALIDATION(
+                  'Either exercise_id or exercise_name must be provided'
+                );
+              }
+              const metadata = resolveExerciseMetadata(args);
+              const update = Object.fromEntries(
+                Object.entries({
+                  name: args.name,
+                  category: args.category,
+                  calories_per_hour: args.calories_per_hour,
+                  description: args.description,
+                  modality: args.modality,
+                  health_activity_type: args.health_activity_type,
+                  force: args.force,
+                  level: args.level,
+                  mechanic: args.mechanic,
+                  instructions: args.instructions,
+                  images: args.images,
+                  shared_with_public: args.shared_with_public,
+                  ...metadata,
+                }).filter(([, value]) => value !== undefined)
+              );
+              if (Object.keys(update).length === 0) {
+                return ERRORS.VALIDATION(
+                  'Nothing to update: pass name, category, calories_per_hour, description, modality, health_activity_type, force, level, mechanic, primary_muscles, secondary_muscles, equipment, instructions, images or shared_with_public.'
+                );
+              }
+              let row: ExerciseCatalogRow | undefined;
+              if (args.exercise_id) {
+                row = (await exerciseDb.getExerciseById(
+                  args.exercise_id,
+                  userId
+                )) as ExerciseCatalogRow | undefined;
+              } else {
+                // The user's own exercise of that name first, hidden ones
+                // included: a library one of the same name can't be edited.
+                const own = await findOwnExercisesNamed(
+                  userId,
+                  String(args.exercise_name)
+                );
+                if (own.length > 1) {
+                  return ERRORS.VALIDATION(
+                    `Several of the user's exercises are named "${args.exercise_name}": ${own.map((r) => r.id).join(', ')}. Pass exercise_id, or merge_exercises them first.`
+                  );
+                }
+                if (own.length === 1) {
+                  row = (await exerciseDb.getExerciseById(
+                    own[0].id,
+                    userId
+                  )) as ExerciseCatalogRow | undefined;
+                } else {
+                  row = (
+                    (await exerciseService.searchExercises(
+                      userId,
+                      args.exercise_name,
+                      userId,
+                      undefined,
+                      undefined
+                    )) as ExerciseCatalogRow[]
+                  ).find(
+                    (r) =>
+                      String(r.name).toLowerCase() ===
+                      String(args.exercise_name).toLowerCase()
+                  );
+                }
+              }
+              if (!row) {
+                return ERRORS.NOT_FOUND(
+                  'Exercise',
+                  String(args.exercise_id ?? args.exercise_name)
+                );
+              }
+              if (row.user_id !== userId) {
+                return ERRORS.FORBIDDEN(
+                  `"${row.name}" is a library exercise or another account's, so it can't be edited. duplicate_exercise makes the user's own copy to edit, and merge_exercises can then fold an old duplicate into it.`
+                );
+              }
+              // Health imports find the day's calories by this name.
+              if (
+                args.name !== undefined &&
+                args.name !== row.name &&
+                (row.name === ACTIVE_CALORIES || args.name === ACTIVE_CALORIES)
+              ) {
+                return ERRORS.VALIDATION(
+                  `"${ACTIVE_CALORIES}" holds the calories health data imports; it can't be renamed, and no other exercise can take its name.`
+                );
+              }
+              if (
+                args.name !== undefined &&
+                args.name.toLowerCase() !== String(row.name).toLowerCase()
+              ) {
+                // Hidden exercises too, which searches leave out.
+                const taken = (
+                  await findOwnExercisesNamed(userId, args.name)
+                ).find((r) => String(r.id) !== String(row.id));
+                if (taken) {
+                  return ERRORS.VALIDATION(
+                    `The user already has ${taken.is_quick_exercise ? 'a hidden exercise' : 'an exercise'} named "${taken.name}" (ID: ${taken.id}). Nothing was changed; to combine the two, use merge_exercises.`
+                  );
+                }
+              }
+              if (
+                args.modality !== undefined &&
+                !isBodyweightModality(args.modality) &&
+                (await hasAssistedPlannedSets(userId, String(row.id)))
+              ) {
+                return ERRORS.VALIDATION(
+                  `A workout preset or plan has a negative (assisted) weight for "${row.name}", which only a bodyweight modality can take. Nothing was changed; change those sets first, or keep a bodyweight modality.`
+                );
+              }
+              const updated = (await exerciseService.updateExercise(
+                userId,
+                row.id,
+                update
+              )) as ExerciseCatalogRow;
+              // The training review reads muscles from the logged entries,
+              // so entries logged without any take the new ones.
+              let entriesNote = '';
+              if (
+                metadata.primary_muscles !== undefined ||
+                metadata.secondary_muscles !== undefined
+              ) {
+                try {
+                  const filled = await fillEmptyEntryMusclesForUser(
+                    userId,
+                    String(row.id)
+                  );
+                  if (filled > 0) {
+                    entriesNote = ` ${filled} logged ${filled === 1 ? 'entry' : 'entries'} without muscles took these.`;
+                  }
+                } catch (error) {
+                  log(
+                    'warn',
+                    `[exerciseTools] Muscles of exercise ${row.id} saved, but its entries were not filled:`,
+                    error
+                  );
+                  entriesNote = ` The logged entries without muscles could not be given them this time. To retry, read the muscles now saved with sparky_get_exercise_details and send those to update_exercise (muscle_groups there is primary_muscles here) with exercise_id=${updated.id}.`;
+                }
+              }
+              if (args.name !== undefined && args.name !== row.name) {
+                entriesNote += ` Entries logged before keep the name "${row.name}".`;
+              }
+              return formatConfirmation(
+                `Exercise "${updated.name}" updated (ID: ${updated.id}). ${describeMetadata(updated)}${entriesNote}${customNamesNote(metadata)}`
+              );
+            }
+
+            case 'merge_exercises': {
+              // Only the account owner may merge: the merge deletes
+              // exercises, as with merge_foods.
+              if (actorUserIdFor(userId) !== userId) {
+                return ERRORS.OWN_ACCOUNT_ONLY();
+              }
+              try {
+                const merged = await mergeExercises(
+                  userId,
+                  args.keep_exercise_id,
+                  args.remove_exercise_ids
+                );
+                const count = (n: number, one: string, many: string) =>
+                  `${n} ${n === 1 ? one : many}`;
+                const moved = (
+                  [
+                    [
+                      merged.moved_diary_entries,
+                      'diary entry',
+                      'diary entries',
+                    ],
+                    [
+                      merged.moved_preset_items,
+                      'workout preset item',
+                      'workout preset items',
+                    ],
+                    [
+                      merged.moved_plan_items,
+                      'workout plan item',
+                      'workout plan items',
+                    ],
+                  ] as const
+                )
+                  .filter(([n]) => n > 0)
+                  .map(([n, one, many]) => count(n, one, many));
+                const removed = merged.removed_exercise_ids.length;
+                return formatConfirmation(
+                  `Merged ${count(removed, 'exercise', 'exercises')} into "${merged.keep_name}" (${merged.keep_exercise_id}) and deleted ${removed === 1 ? 'it' : 'them'}.${moved.length > 0 ? ` Moved: ${moved.join(', ')}.` : ` Nothing referenced ${removed === 1 ? 'it' : 'them'}.`}${merged.moved_diary_entries > 0 ? ` The moved entries now carry the name "${merged.keep_name}", so progress shows one series and personal records count them with the kept exercise's entries of that name; their sets are as logged.` : ''}${merged.filled_entry_muscles > 0 ? ` ${count(merged.filled_entry_muscles, 'entry', 'entries')} without muscles took the kept exercise's.` : ''}${merged.other_modality_entries > 0 ? ` ${count(merged.other_modality_entries, 'moved entry was', 'moved entries were')} logged with another modality than the kept exercise's and ${merged.other_modality_entries === 1 ? 'keeps' : 'keep'} it.` : ''}`
+                );
+              } catch (error) {
+                if (error instanceof MergeExercisesError) {
+                  if (error.code === 'NOT_FOUND' || error.code === 'BUSY') {
+                    return toolError(error.code, error.message);
+                  }
+                  return error.code === 'FORBIDDEN'
+                    ? ERRORS.FORBIDDEN(error.message)
+                    : ERRORS.VALIDATION(error.message);
+                }
+                throw error;
+              }
+            }
+
+            case 'search_free_exercise_db': {
+              // The provider row is per user: resolve it instead of pinning an
+              // id, which would drift for any other account.
+              const providers =
+                await externalProviderRepository.getActiveProvidersByTypes(
+                  userId,
+                  ['free-exercise-db']
+                );
+              const provider = providers[0];
+              if (!provider) {
+                return ERRORS.VALIDATION(
+                  'No active "free-exercise-db" provider for this user. Add it in Settings → External providers first.'
+                );
+              }
               const { limit, offset } = normalizePagination(
                 args.limit,
                 args.offset
               );
-              const { exercises, totalCount } =
-                await exerciseService.searchExercisesPaginated(
+              // The provider pages by (page, pageSize), but a caller may ask
+              // for any offset: formatList returns a continuation offset that
+              // stops after the items it showed, which is rarely a page
+              // boundary. So the window is read from the page covering the
+              // offset (and the one after it when the offset falls inside it)
+              // and sliced to the exact positions asked for.
+              const page = Math.floor(offset / limit) + 1;
+              const skip = offset - (page - 1) * limit;
+              const readPage = (pageNumber: number) =>
+                exerciseService.searchExternalExercises(
                   userId,
                   args.searchTerm,
-                  userId,
-                  args.equipment ? [args.equipment] : undefined,
-                  args.muscleGroup ? [args.muscleGroup] : undefined,
-                  limit,
-                  offset
+                  provider.id,
+                  'free-exercise-db',
+                  args.equipment ? splitCommaList(args.equipment) : [],
+                  args.muscleGroup ? [args.muscleGroup] : [],
+                  'en',
+                  pageNumber,
+                  limit
                 );
-              const result = buildPaginatedResult(
-                exercises.map(projectExercise),
-                totalCount,
-                offset
-              );
+              const first = await readPage(page);
+              let totalCount = first.pagination.totalCount;
+              let items = (
+                skip > 0 ? first.items.slice(skip) : first.items
+              ) as Array<{
+                id: string;
+                name: string;
+                category?: string | null;
+                force?: string | null;
+                level?: string | null;
+                mechanic?: string | null;
+                equipment?: string[] | null;
+                primary_muscles?: string[] | null;
+                secondary_muscles?: string[] | null;
+              }>;
+              if (
+                skip > 0 &&
+                items.length < limit &&
+                offset + items.length < totalCount
+              ) {
+                const next = await readPage(page + 1);
+                items = items
+                  .concat(next.items as typeof items)
+                  .slice(0, limit);
+                totalCount = next.pagination.totalCount;
+              }
+              const hasMore = offset + items.length < totalCount;
               return formatList(
-                result.data,
-                `Exercise Search: "${args.searchTerm}"`,
-                (e: ProjectedExercise) =>
-                  `**${e.name}** (${e.category || 'Uncategorized'})\n  Muscles: ${e.muscle_groups?.join(', ') || 'N/A'} | Equipment: ${e.equipment?.join(', ') || 'None'}\n  ID: ${e.id}`,
-
+                items,
+                `Free Exercise DB: "${args.searchTerm}"`,
+                (e) =>
+                  `**${e.name}** (${e.category || 'Uncategorized'})\n  Muscles: ${e.primary_muscles?.join(', ') || 'N/A'} | Equipment: ${e.equipment?.join(', ') || 'None'}\n  Level: ${e.level || 'N/A'} | Force: ${e.force || 'N/A'} | Mechanic: ${e.mechanic || 'N/A'}\n  ID (for import_free_exercise_db): ${e.id}`,
                 {
-                  total_count: result.total_count,
-                  has_more: result.has_more,
-                  next_offset: result.next_offset,
+                  total_count: totalCount,
+                  has_more: hasMore,
+                  next_offset: hasMore ? offset + items.length : null,
                 }
               );
             }
 
-            case 'create_exercise': {
-              // MCP returned the existing exercise (same confirmation text)
-              // when one already matched the name case-insensitively.
-              const existing = await findExerciseByExactName(userId, args.name);
+            case 'import_free_exercise_db': {
+              // Idempotent server-side: re-importing returns the existing copy.
               const exercise =
-                existing ??
-                (await exerciseService.createExercise(userId, {
-                  name: args.name,
-                  category: args.category || 'custom',
-                  calories_per_hour: args.calories_per_hour || 300,
-                  description: args.description || null,
-                  modality: args.modality,
-                  health_activity_type: args.health_activity_type,
-                  is_custom: true,
-                  shared_with_public: false,
-                  source: 'manual',
-                }));
-              return formatConfirmation(`Exercise "${exercise.name}" created.`);
+                await exerciseService.addFreeExerciseDBExerciseToUserExercises(
+                  userId,
+                  args.free_exercise_db_id
+                );
+              return formatConfirmation(
+                `Exercise "${exercise.name}" imported from Free Exercise DB (source id "${args.free_exercise_db_id}") with its muscles, equipment, force/level/mechanic, instructions and images.`
+              );
             }
 
             case 'duplicate_exercise': {
@@ -1999,90 +2630,6 @@ For personal records, stalled lifts and sessions per week, use sparky_get_exerci
               });
               return formatConfirmation(
                 `Exercise "${copy.name}" created as a copy of "${original.name}" (ID: ${copy.id}).`
-              );
-            }
-
-            case 'update_exercise': {
-              const resolved = await resolveOwnedExercise(
-                userId,
-                args,
-                'update_exercise'
-              );
-              if (!resolved.exercise) return resolved.text;
-              const current = resolved.exercise;
-
-              const requested: Partial<
-                Record<ExerciseEditField, ExerciseFieldValue>
-              > = {};
-              if (args.name !== undefined) requested.name = args.name;
-              if (args.category !== undefined)
-                requested.category = args.category;
-              if (args.calories_per_hour !== undefined)
-                requested.calories_per_hour = args.calories_per_hour;
-              if (args.description !== undefined)
-                requested.description = args.description;
-              if (args.equipment !== undefined)
-                requested.equipment = toTagList(args.equipment);
-              if (args.primary_muscles !== undefined)
-                requested.primary_muscles = toTagList(args.primary_muscles);
-              if (args.secondary_muscles !== undefined)
-                requested.secondary_muscles = toTagList(args.secondary_muscles);
-              if (args.instructions !== undefined)
-                requested.instructions = toStepList(args.instructions);
-              if (args.modality !== undefined)
-                requested.modality = args.modality;
-              if (args.level !== undefined) requested.level = args.level;
-              if (args.force !== undefined) requested.force = args.force;
-              if (args.mechanic !== undefined)
-                requested.mechanic = args.mechanic;
-              const requestedFields = Object.keys(
-                requested
-              ) as ExerciseEditField[];
-              if (requestedFields.length === 0) {
-                return ERRORS.VALIDATION(
-                  'Provide at least one field to change: name, category, calories_per_hour, description, equipment, primary_muscles, secondary_muscles, instructions, modality, level, force or mechanic'
-                );
-              }
-
-              const changes: ExerciseFieldChange[] = requestedFields
-                .map((field) => ({
-                  field,
-                  before: currentExerciseField(current, field),
-                  after: requested[field] as ExerciseFieldValue,
-                }))
-                .filter(
-                  (c) => JSON.stringify(c.before) !== JSON.stringify(c.after)
-                );
-              if (changes.length === 0) {
-                return `"${current.name}" already has these values. Nothing was changed.`;
-              }
-
-              if (args.confirmed !== true) {
-                return (
-                  `Preview of changes to "${current.name}" (ID: ${current.id}):\n${formatFieldChanges(changes)}\n\n` +
-                  'Diary entries keep their own copy of the exercise and are not changed by this. ' +
-                  'Confirm with the user first. If they agree, call update_exercise again with the same fields and confirmed=true. Nothing was changed.'
-                );
-              }
-
-              const updateData = Object.fromEntries(
-                changes.map((c) => [c.field, c.after])
-              );
-              const updated = (await exerciseService.updateExercise(
-                userId,
-                current.id,
-                updateData
-              )) as EditableExerciseRow;
-              const applied = changes.map((c) => ({
-                ...c,
-                after: currentExerciseField(updated, c.field),
-              }));
-              return (
-                formatConfirmation(
-                  `Exercise "${updated.name}" updated (ID: ${current.id}):`
-                ) +
-                `\n${formatFieldChanges(applied)}\n\n` +
-                'Diary entries were not changed. To copy the new name or calories per hour onto logged entries, use sync_exercise_entries.'
               );
             }
 
@@ -2302,7 +2849,7 @@ For personal records, stalled lifts and sessions per week, use sparky_get_exerci
               });
               if (!removed) {
                 return ERRORS.VALIDATION(
-                  `The images on "${exercise.name}" changed in the meantime. Call get_exercise_details again to see the current list. Nothing was changed.`
+                  `The images on "${exercise.name}" changed in the meantime. Call sparky_get_exercise_details again to see the current list. Nothing was changed.`
                 );
               }
               return formatConfirmation(
@@ -2315,17 +2862,15 @@ For personal records, stalled lifts and sessions per week, use sparky_get_exerci
                 args.exercise_name = 'General Exercise';
               }
               // Parse sets if it arrives as a JSON string (LLM serialisation quirk)
-              let parsedSets: ExerciseSetInput[] | undefined;
-              if (typeof args.sets === 'string') {
-                try {
-                  parsedSets = JSON.parse(args.sets);
-                } catch {
-                  parsedSets = undefined;
-                }
-              } else {
-                parsedSets = args.sets;
-              }
+              const parsedSetsResult = parseSetsInput(args.sets, {
+                ignoreInvalidJson: true,
+              });
+              if (!parsedSetsResult.ok) return parsedSetsResult.error;
+              const parsedSets = parsedSetsResult.sets;
               let exerciseId = args.exercise_id;
+              // Set when this call creates the exercise, so a refused insert
+              // doesn't leave it behind.
+              let createdId: string | undefined;
               if (!exerciseId && args.exercise_name) {
                 // Exact match first, then fuzzy, then auto-create — MCP's
                 // resolution order.
@@ -2335,13 +2880,24 @@ For personal records, stalled lifts and sessions per week, use sparky_get_exerci
                   userId,
                   undefined,
                   undefined
-                )) as Array<{ id: string; name: string }>;
-                const name = args.exercise_name.toLowerCase();
+                )) as Array<{ id: string; name: string; user_id?: unknown }>;
                 const found =
-                  rows.find((e) => String(e.name).toLowerCase() === name) ??
-                  rows[0];
+                  pickByName(rows, args.exercise_name, userId) ?? rows[0];
                 if (found) {
                   exerciseId = found.id;
+                } else if (
+                  (Array.isArray(parsedSets) ? parsedSets : []).some(
+                    (set) => Number(set?.weight) < 0
+                  )
+                ) {
+                  // A new exercise is never a bodyweight one, so a negative
+                  // (assisted) weight on it can only fail. Say so before
+                  // creating it.
+                  return toolError(
+                    'VALIDATION',
+                    'Nothing was logged. Negative weight is only valid on a bodyweight exercise.',
+                    `No exercise matches ${JSON.stringify(args.exercise_name)}. For assisted (negative) weight, create it first with create_exercise(modality: bodyweight_reps), then retry.`
+                  );
                 } else {
                   const created = await exerciseService.createExercise(userId, {
                     name: args.exercise_name,
@@ -2352,112 +2908,48 @@ For personal records, stalled lifts and sessions per week, use sparky_get_exerci
                     source: 'manual',
                   });
                   exerciseId = created.id;
+                  createdId = created.id;
                 }
               }
               // skipDuplicateCheck: logging the same exercise twice in a day
               // must create two entries (MCP always inserted), not merge into
               // the server's manual same-exercise/same-date upsert.
-              const entry = await exerciseService.createExerciseEntry(
-                userId,
-                actorUserIdFor(userId),
-                {
-                  exercise_id: exerciseId,
-                  entry_date: args.entry_date,
-                  entry_time: args.entry_time,
-                  duration_minutes: args.duration_minutes,
-                  calories_burned: args.calories_burned,
-                  notes: args.notes,
-                  distance: args.distance,
-                  avg_heart_rate: args.avg_heart_rate,
-                  steps: args.steps,
-                  sets: parsedSets ? toRepoSets(parsedSets) : undefined,
-                },
-                { skipDuplicateCheck: true }
-              );
+              let entry;
+              try {
+                entry = await exerciseService.createExerciseEntry(
+                  userId,
+                  actorUserIdFor(userId),
+                  {
+                    exercise_id: exerciseId,
+                    entry_date: args.entry_date,
+                    entry_time: args.entry_time,
+                    duration_minutes: args.duration_minutes,
+                    calories_burned: args.calories_burned,
+                    notes: args.notes,
+                    distance: args.distance,
+                    avg_heart_rate: args.avg_heart_rate,
+                    steps: args.steps,
+                    sets: parsedSets ? toRepoSets(parsedSets) : undefined,
+                  },
+                  { skipDuplicateCheck: true }
+                );
+              } catch (error) {
+                // A rule the insert checks, such as a negative weight on an
+                // exercise that is not bodyweight.
+                if (createdId) {
+                  await removeCreatedExercises(userId, [{ id: createdId }]);
+                }
+                if (error instanceof ValidationError) {
+                  return toolError(
+                    'VALIDATION',
+                    `Nothing was logged. ${error.message}`,
+                    'Fix that value and retry.'
+                  );
+                }
+                throw error;
+              }
               return formatConfirmation(
                 `Exercise logged for ${args.entry_date}.${entry?.id ? `\nentry_id: ${entry.id}` : ''}`
-              );
-            }
-
-            case 'list_exercise_diary': {
-              const grouped = (await exerciseService.getExerciseEntriesByDate(
-                actorUserIdFor(userId),
-                userId,
-                args.entry_date
-              )) as DiaryEntryItem[];
-              // Flatten preset sessions into their member entries and attach preset WOD details
-              // The score lives on the preset session, so it is shown once, on
-              // the session's first exercise.
-              const entries = grouped.flatMap((item: DiaryEntryItem) => {
-                if (item.type !== 'preset') return [item];
-                const score = findWodScore(item.activity_details);
-                return (item.exercises ?? []).map(
-                  (ex: DiaryEntryItem, idx: number) =>
-                    idx === 0
-                      ? {
-                          ...ex,
-                          ...(score ? { preset_wod_score: score } : {}),
-                          ...(item.location
-                            ? { preset_location: item.location }
-                            : {}),
-                        }
-                      : ex
-                );
-              });
-              entries.sort(
-                (a: DiaryEntryItem, b: DiaryEntryItem) =>
-                  new Date(a.created_at ?? 0).getTime() -
-                  new Date(b.created_at ?? 0).getTime()
-              );
-              return formatList(
-                entries,
-                `Exercise Diary: ${args.entry_date}`,
-                (e: DiaryEntryItem) => {
-                  let text = `**${e.name}**`;
-                  const sets: ExerciseSetInput[] = e.sets ?? [];
-                  if (sets.length > 0)
-                    text += ` — ${sets.length} ${sets.length === 1 ? 'set' : 'sets'}`;
-                  const minutes = Math.round(Number(e.duration_minutes));
-                  if (minutes > 0) text += ` | ${minutes} min`;
-                  const kcal = Math.round(Number(e.calories_burned));
-                  if (kcal > 0) text += ` | ${kcal} kcal`;
-                  const dist = Number(e.distance);
-                  if (Number.isFinite(dist) && dist > 0)
-                    text += ` | ${Math.round(dist * 100) / 100} dist`;
-                  const hr = Math.round(Number(e.avg_heart_rate));
-                  if (Number.isFinite(hr) && hr > 0) text += ` | ${hr} bpm`;
-                  if (isSet(e.steps)) text += ` | ${e.steps} steps`;
-                  if (sets.length > 0) {
-                    const setLine = sets
-                      .map((s) => {
-                        const parts: string[] = [];
-                        if (isSet(s.reps)) parts.push(`${s.reps}r`);
-                        if (isSet(s.weight)) parts.push(`${s.weight}kg`);
-                        if (isSet(s.duration)) parts.push(`${s.duration}s`);
-                        if (isSet(s.distance)) parts.push(`${s.distance}km`);
-                        if (isSet(s.rpe)) parts.push(`RPE ${s.rpe}`);
-                        if (isSet(s.rir)) parts.push(`RIR ${s.rir}`);
-                        let str = parts.join('×');
-                        if (isSet(s.rest_time))
-                          str += ` (rest ${s.rest_time}s)`;
-                        if (s.notes) str += ` (${s.notes})`;
-                        return str;
-                      })
-                      .filter(Boolean)
-                      .join('; ');
-                    if (setLine) text += `\n  Sets: ${setLine}`;
-                  }
-                  const wodDetail: WodScoreDetail | undefined =
-                    e.preset_wod_score ?? findWodScore(e.activity_details);
-                  if (wodDetail) {
-                    text += `\n  Score: ${formatWodScore(wodDetail)}`;
-                  }
-                  if (e.preset_location)
-                    text += `\n  Location: ${e.preset_location}`;
-                  if (e.notes) text += `\n  Notes: ${e.notes}`;
-                  text += `\n  ID: ${e.id}`;
-                  return text;
-                }
               );
             }
 
@@ -2541,6 +3033,12 @@ For personal records, stalled lifts and sessions per week, use sparky_get_exerci
                   if (progression) text += `   progression: ${progression}\n`;
                   if (ex.equipment_brand) {
                     text += `   equipment_brand: ${ex.equipment_brand}\n`;
+                  }
+                  if (ex.machine) {
+                    text += `   machine: ${gymMachineTitle(ex.machine)}\n`;
+                    if (ex.machine.notes) {
+                      text += `   machine settings: ${ex.machine.notes}\n`;
+                    }
                   }
                   if (ex.ramp_increment) {
                     text += `   ramp_increment: ${ex.ramp_increment > 0 ? '+' : ''}${ex.ramp_increment}kg per working set\n`;
@@ -2686,7 +3184,7 @@ For personal records, stalled lifts and sessions per week, use sparky_get_exerci
                   `Nothing was logged. create_if_missing can't create exercises for a family member: ${resolved.toCreate
                     .map((c) => JSON.stringify(c.name))
                     .join(', ')}.`,
-                  'Resolve each of these names to an existing exercise_id with search_exercises, then retry.'
+                  'Resolve each of these names to an existing exercise_id with sparky_search_exercises, then retry.'
                 );
               }
 
@@ -2782,16 +3280,9 @@ For personal records, stalled lifts and sessions per week, use sparky_get_exerci
 
             case 'update_exercise_entry': {
               // Parse sets if it arrives as a JSON string, matching log_exercise.
-              let parsedSets: ExerciseSetInput[] | undefined;
-              if (typeof args.sets === 'string') {
-                try {
-                  parsedSets = JSON.parse(args.sets);
-                } catch {
-                  return ERRORS.VALIDATION('Invalid JSON format for sets');
-                }
-              } else {
-                parsedSets = args.sets;
-              }
+              const parsedSetsResult = parseSetsInput(args.sets);
+              if (!parsedSetsResult.ok) return parsedSetsResult.error;
+              const parsedSets = parsedSetsResult.sets;
               try {
                 await exerciseService.updateExerciseEntry(
                   userId,
@@ -2810,6 +3301,13 @@ For personal records, stalled lifts and sessions per week, use sparky_get_exerci
                   }
                 );
               } catch (error) {
+                if (error instanceof ValidationError) {
+                  return toolError(
+                    'VALIDATION',
+                    `Nothing was changed. ${error.message}`,
+                    'Fix that value and retry.'
+                  );
+                }
                 if (
                   error instanceof Error &&
                   error.message.includes('not found')
@@ -2839,35 +3337,6 @@ For personal records, stalled lifts and sessions per week, use sparky_get_exerci
               return formatConfirmation('Exercise entry deleted.');
             }
 
-            case 'get_exercise_details': {
-              const exercise = await getExerciseDetails(userId, {
-                exercise_id: args.exercise_id,
-                exercise_name: args.exercise_name,
-              });
-              let text = `### ${exercise.name}\n\n`;
-              if (exercise.description) text += `*${exercise.description}*\n\n`;
-              text += `**Category:** ${exercise.category}\n`;
-              text += `**Equipment:** ${exercise.equipment?.join(', ') || 'None'}\n`;
-              text += `**Muscles:** ${exercise.muscle_groups?.join(', ') || 'N/A'}\n\n`;
-
-              if (exercise.instructions && exercise.instructions.length > 0) {
-                text += '#### Instructions\n';
-                exercise.instructions.forEach((ins, i) => {
-                  text += `${i + 1}. ${ins}\n`;
-                });
-              }
-
-              if (exercise.images.length > 0) {
-                if (exercise.instructions.length > 0) text += '\n';
-                text += '#### Images (index: path)\n';
-                exercise.images.forEach((imagePath, i) => {
-                  text += `- [${i}] ${imagePath}\n`;
-                });
-              }
-
-              return text;
-            }
-
             case 'create_workout_preset': {
               if (args.workout_format === 'amrap' && !args.time_cap_seconds) {
                 return ERRORS.VALIDATION(
@@ -2876,6 +3345,9 @@ For personal records, stalled lifts and sessions per week, use sparky_get_exerci
               }
               const parsed = parsePresetExercises(args.exercises);
               if (!parsed.ok) return parsed.error;
+              const createExercises = toPresetExercises(parsed.exercises);
+              const createRangeError = presetRangeError(createExercises);
+              if (createRangeError) return createRangeError;
               const preset = await workoutPresetService.createWorkoutPreset(
                 userId,
                 {
@@ -2885,7 +3357,7 @@ For personal records, stalled lifts and sessions per week, use sparky_get_exerci
                   is_public: args.is_public ?? false,
                   workout_format: args.workout_format || 'standard',
                   time_cap_seconds: args.time_cap_seconds ?? null,
-                  exercises: toPresetExercises(parsed.exercises),
+                  exercises: createExercises,
                 }
               );
               return formatConfirmation(
@@ -2932,6 +3404,23 @@ For personal records, stalled lifts and sessions per week, use sparky_get_exerci
                 }
               }
               try {
+                // Merged with the settings the model left out, then checked
+                // as a whole, so a new bottom can't land above a kept top.
+                const updateExercises = exercises
+                  ? toPresetExercises(
+                      exercises,
+                      (
+                        await workoutPresetService.getWorkoutPresetById(
+                          userId,
+                          args.preset_id
+                        )
+                      )?.exercises ?? []
+                    )
+                  : undefined;
+                const updateRangeError = updateExercises
+                  ? presetRangeError(updateExercises)
+                  : null;
+                if (updateRangeError) return updateRangeError;
                 const preset = await workoutPresetService.updateWorkoutPreset(
                   userId,
                   args.preset_id,
@@ -2941,17 +3430,7 @@ For personal records, stalled lifts and sessions per week, use sparky_get_exerci
                     is_public: args.is_public,
                     workout_format: args.workout_format,
                     time_cap_seconds: args.time_cap_seconds,
-                    exercises: exercises
-                      ? toPresetExercises(
-                          exercises,
-                          (
-                            await workoutPresetService.getWorkoutPresetById(
-                              userId,
-                              args.preset_id
-                            )
-                          )?.exercises ?? []
-                        )
-                      : undefined,
+                    exercises: updateExercises,
                   }
                 );
                 return formatConfirmation(
@@ -3008,41 +3487,6 @@ For personal records, stalled lifts and sessions per week, use sparky_get_exerci
               return formatConfirmation('Workout preset deleted.');
             }
 
-            case 'get_exercise_progress': {
-              const progress = await getExerciseProgress(userId, {
-                exercise_id: args.exercise_id,
-                exercise_name: args.exercise_name,
-                start_date: args.start_date,
-                end_date: args.end_date,
-                limit: args.limit,
-                offset: args.offset,
-              });
-              return formatList(
-                progress.data,
-                `Exercise Progress: ${args.exercise_name || args.exercise_id}`,
-                (p: ProgressDay) => {
-                  let text = `**${p.entry_date}**: Max Weight: ${p.max_weight}kg | Max Reps: ${p.max_reps} | Volume: ${p.total_volume}kg`;
-                  if (p.top_set) {
-                    text += ` | Top set: ${
-                      p.top_set.weight
-                        ? `${p.top_set.weight}kg×${p.top_set.reps}`
-                        : `${p.top_set.reps} reps`
-                    }`;
-                    if (isSet(p.top_set.rpe)) text += ` @RPE ${p.top_set.rpe}`;
-                  }
-                  if (isSet(p.e1rm)) text += ` | e1RM: ${p.e1rm}kg`;
-                  text += ` | Working: ${p.working_sets} ${p.working_sets === 1 ? 'set' : 'sets'}, ${p.working_volume}kg`;
-                  if (p.notes) text += ` | Notes: ${p.notes}`;
-                  return text;
-                },
-                {
-                  total_count: progress.total_count,
-                  has_more: progress.has_more,
-                  next_offset: progress.next_offset,
-                }
-              );
-            }
-
             case 'suggest_alternatives': {
               const exercise = await getExerciseDetails(userId, {
                 exercise_id: args.exercise_id,
@@ -3096,6 +3540,7 @@ For personal records, stalled lifts and sessions per week, use sparky_get_exerci
                 id: string;
                 name: string;
                 mechanic: string | null;
+                progressionMode?: string | null;
               }[];
               if (args.preset_id || args.preset_name) {
                 let presetId = args.preset_id;
@@ -3115,6 +3560,7 @@ For personal records, stalled lifts and sessions per week, use sparky_get_exerci
                   exercises?: {
                     exercise_id: string;
                     exercise_name?: string | null;
+                    progression_mode?: string | null;
                     exercise?: {
                       name?: string;
                       mechanic?: string | null;
@@ -3128,6 +3574,7 @@ For personal records, stalled lifts and sessions per week, use sparky_get_exerci
                     exercise.exercise?.name ??
                     'Exercise',
                   mechanic: exercise.exercise?.mechanic ?? null,
+                  progressionMode: exercise.progression_mode ?? null,
                 }));
               } else {
                 // The raw row, not getExerciseDetails' projection: the
@@ -3171,7 +3618,17 @@ For personal records, stalled lifts and sessions per week, use sparky_get_exerci
                 targets.map((target) => target.id),
                 null
               );
-              return formatCoaching(result, targets);
+              // The switch that hides the in-workout prompt (#3167) applies
+              // to the assistant too.
+              const settings = await getWorkoutCoachingSettings(
+                userId,
+                actorUserIdFor(userId)
+              );
+              return formatCoaching(
+                result,
+                targets,
+                settings.variation_suggestions !== false
+              );
             }
 
             default:
@@ -3190,57 +3647,9 @@ For personal records, stalled lifts and sessions per week, use sparky_get_exerci
       },
     }),
 
-    sparky_list_exercises: tool({
-      description:
-        'Returns a paginated exercise catalog for the authenticated user.',
-      inputSchema: listExercisesSchema,
-      execute: async (rawArgs) => {
-        const parsed = listExercisesSchema.safeParse(
-          normalizeDayKeywords(rawArgs, tz)
-        );
-        if (!parsed.success) {
-          return formatZodError(parsed.error);
-        }
-        try {
-          const { limit, offset } = normalizePagination(
-            parsed.data.limit,
-            parsed.data.offset
-          );
-          const search = parsed.data.search?.trim() || undefined;
-          const [rows, totalCount] = await Promise.all([
-            exerciseDb.getExercisesWithPagination(
-              userId,
-              search,
-              null,
-              null,
-              null,
-              null,
-              limit,
-              offset
-            ),
-            exerciseDb.countExercises(userId, search, null, null, null, null),
-          ]);
-          const data = buildPaginatedResult(
-            rows.map((r: Record<string, unknown>) =>
-              compactRecord(r, EXERCISE_CATALOG_DROP)
-            ),
-            totalCount,
-            offset
-          );
-          return formatJsonResult(data);
-        } catch (error) {
-          log('error', '[Exercise Tool] sparky_list_exercises error:', error);
-          if (error instanceof Error && error.message.includes('not found')) {
-            return ERRORS.NOT_FOUND('Exercise', 'unknown');
-          }
-          return ERRORS.DB_ERROR(error);
-        }
-      },
-    }),
-
     sparky_get_exercise_details: tool({
       description:
-        'Returns full details for one exercise by exercise_id or exercise_name.',
+        'Returns full details for one exercise by exercise_id or exact exercise_name: muscles, equipment, modality, instructions, images (each as "[index] path"), and own (true when update_exercise / merge_exercises can change it).',
       inputSchema: getExerciseDetailsSchema,
       execute: async (rawArgs) => {
         const parsed = getExerciseDetailsSchema.safeParse(
@@ -3249,9 +3658,15 @@ For personal records, stalled lifts and sessions per week, use sparky_get_exerci
         if (!parsed.success) {
           return formatZodError(parsed.error);
         }
+        if (!parsed.data.exercise_id && !parsed.data.exercise_name) {
+          return ERRORS.MISSING_PARAMS(['exercise_id (or exercise_name)']);
+        }
         try {
           const data = await getExerciseDetails(userId, parsed.data);
-          return formatJsonResult(data);
+          return formatJsonResult({
+            ...data,
+            images: data.images.map((path, i) => `[${i}] ${path}`),
+          });
         } catch (error) {
           log(
             'error',
@@ -3270,7 +3685,8 @@ For personal records, stalled lifts and sessions per week, use sparky_get_exerci
     }),
 
     sparky_search_exercises: tool({
-      description: 'Searches exercises by name and optional filters.',
+      description:
+        'Searches the exercises the user can log (their own, shared and library ones) by name, muscle and equipment, or browses all of them A-Z when query is left out. sparky_get_exercise_details has the instructions and images.',
       inputSchema: searchExercisesSchema,
       execute: async (rawArgs) => {
         const parsed = searchExercisesSchema.safeParse(
@@ -3288,10 +3704,16 @@ For personal records, stalled lifts and sessions per week, use sparky_get_exerci
           const { exercises, totalCount } =
             await exerciseService.searchExercisesPaginated(
               userId,
-              args.query,
+              args.query?.trim(),
               userId,
-              args.equipment ? [args.equipment] : undefined,
-              args.muscle_group ? [args.muscle_group] : undefined,
+              withCanonicalName(
+                args.equipment,
+                resolveCanonicalOrCustomEquipment
+              ),
+              withCanonicalName(
+                args.muscle_group?.split(',', 20).map((name) => name.trim()),
+                resolveCanonicalOrCustomMuscle
+              ),
               limit,
               offset
             );
@@ -3303,36 +3725,61 @@ For personal records, stalled lifts and sessions per week, use sparky_get_exerci
           return formatJsonResult(data);
         } catch (error) {
           log('error', '[Exercise Tool] sparky_search_exercises error:', error);
-          if (error instanceof Error && error.message.includes('not found')) {
-            return ERRORS.NOT_FOUND('Exercise', parsed.data.query);
-          }
           return ERRORS.DB_ERROR(error);
         }
       },
     }),
 
     sparky_get_exercise_diary: tool({
-      description:
-        'Returns entry-level exercise diary data for a specific date or date range.',
-      inputSchema: exerciseDateRangeSchema,
+      description: `Returns exercise diary entries for a date or date range (default today), oldest first, or the newest entries first with latest: true (days ahead, such as planned workouts, count too unless end_date is given). Weights are kg, distances km, set duration and rest_time seconds. sets lists their sets, each with exercise_entry_id, unless one entry's many sets are cut to fit. Exercises logged as one workout share a session_id; session, on the first of them, has its name, notes and location. score is a WOD result. Paged: limit (default ${DEFAULT_PAGE_SIZE}, at most ${MAX_PAGE_SIZE}) and offset; next_offset starts the next page. A device's daily "Active Calories" summary is left out unless include_daily_energy is true; its calories still count in sparky_get_daily_exercise_totals.`,
+      inputSchema: exerciseDiarySchema,
       execute: async (rawArgs) => {
-        const parsed = exerciseDateRangeSchema.safeParse(
+        const parsed = exerciseDiarySchema.safeParse(
           normalizeDayKeywords(rawArgs, tz)
         );
         if (!parsed.success) {
           return formatZodError(parsed.error);
         }
         try {
-          const { startDate, endDate } = exerciseDateRange(parsed.data, tz);
-          const { entries, sets } = await exerciseEntryDb.getExerciseDiaryRange(
-            userId,
-            startDate,
-            endDate
+          const latest = parsed.data.latest === true;
+          const from = parsed.data.date || parsed.data.start_date || null;
+          const to = parsed.data.date || parsed.data.end_date || null;
+          const { startDate, endDate, error } = latest
+            ? {
+                startDate: from,
+                endDate: to,
+                error: openDateRangeError(from, to),
+              }
+            : exerciseDateRange(parsed.data, tz);
+          if (error) return ERRORS.VALIDATION(error);
+          const { limit, offset } = normalizePagination(
+            parsed.data.limit,
+            parsed.data.offset
+          );
+          const { entries, sets, sessions, scores, totalCount } =
+            await exerciseEntryDb.getExerciseDiaryPage(
+              userId,
+              startDate,
+              endDate,
+              {
+                limit,
+                offset,
+                includeDailyEnergy: parsed.data.include_daily_energy ?? false,
+                latest,
+              }
+            );
+          const { has_more, next_offset, total_count } = buildPaginatedResult(
+            entries,
+            totalCount,
+            offset
           );
           const data = {
             start_date: startDate,
             end_date: endDate,
-            entries: entries.map(projectExerciseEntry),
+            total_count,
+            has_more,
+            next_offset,
+            entries: withSessions(entries, sessions, scores),
             sets: sets.map((s: Record<string, unknown>) =>
               compactRecord(s, EXERCISE_SET_DROP)
             ),
@@ -3357,7 +3804,7 @@ For personal records, stalled lifts and sessions per week, use sparky_get_exerci
 
     sparky_get_daily_exercise_totals: tool({
       description:
-        "Returns daily exercise totals for a date or range. entry_count counts workouts only: a day with just a device's Active Calories summary has entry_count 0 but still reports its calories_burned.",
+        "Returns daily exercise totals for a date or range. entry_count counts sessions, not exercise rows: the exercises of one logged or synced session, and a logged workout linked to the synced one on the same day, count once (strength exercises logged one by one on a day are one session; other separate rows are separate sessions); a session recorded by a device under 5 minutes is not a workout (one with no length recorded is), and the device's daily Active Calories summary is excluded; a day with only that summary has entry_count 0 but still reports its calories_burned. duration_minutes, distance and steps add up every row of the day, except that a logged workout linked to a synced one counts once, with the synced side's value when it has one.",
       inputSchema: exerciseDateRangeSchema,
       execute: async (rawArgs) => {
         const parsed = exerciseDateRangeSchema.safeParse(
@@ -3367,7 +3814,11 @@ For personal records, stalled lifts and sessions per week, use sparky_get_exerci
           return formatZodError(parsed.error);
         }
         try {
-          const { startDate, endDate } = exerciseDateRange(parsed.data, tz);
+          const { startDate, endDate, error } = exerciseDateRange(
+            parsed.data,
+            tz
+          );
+          if (error) return ERRORS.VALIDATION(error);
           const rows = await exerciseEntryDb.getDailyExerciseTotalsRange(
             userId,
             startDate,
@@ -3413,38 +3864,6 @@ For personal records, stalled lifts and sessions per week, use sparky_get_exerci
       },
     }),
 
-    sparky_get_recent_exercise_entries: tool({
-      description:
-        'Returns recent entry-level exercise diary rows for the authenticated user.',
-      inputSchema: recentExerciseEntriesSchema,
-      execute: async (rawArgs) => {
-        const parsed = recentExerciseEntriesSchema.safeParse(
-          normalizeDayKeywords(rawArgs, tz)
-        );
-        if (!parsed.success) {
-          return formatZodError(parsed.error);
-        }
-        try {
-          const limit = Math.min(Math.max(parsed.data.limit ?? 50, 1), 200);
-          const rows = await exerciseEntryDb.getRecentExerciseEntries(
-            userId,
-            limit
-          );
-          return formatJsonResult(rows.map(projectExerciseEntry));
-        } catch (error) {
-          log(
-            'error',
-            '[Exercise Tool] sparky_get_recent_exercise_entries error:',
-            error
-          );
-          if (error instanceof Error && error.message.includes('not found')) {
-            return ERRORS.NOT_FOUND('Exercise entries', 'recent');
-          }
-          return ERRORS.DB_ERROR(error);
-        }
-      },
-    }),
-
     sparky_get_exercise_usage: tool({
       description:
         'Shows where a specific exercise_id was used in the exercise diary.',
@@ -3458,7 +3877,8 @@ For personal records, stalled lifts and sessions per week, use sparky_get_exerci
         }
         try {
           const { exercise_id, ...query } = parsed.data;
-          const { startDate, endDate } = exerciseDateRange(query, tz);
+          const { startDate, endDate, error } = exerciseDateRange(query, tz);
+          if (error) return ERRORS.VALIDATION(error);
           const { limit, offset } = normalizePagination(
             query.limit,
             query.offset
@@ -3492,7 +3912,7 @@ For personal records, stalled lifts and sessions per week, use sparky_get_exerci
     }),
 
     sparky_get_exercise_progress: tool({
-      description: `Returns paginated performance history for an exercise, one row per day. ${EXERCISE_PROGRESS_FIELDS}`,
+      description: `Returns paginated performance history for an exercise, one row per day, weights in kg. ${EXERCISE_PROGRESS_FIELDS}`,
       inputSchema: exerciseProgressSchema,
       execute: async (rawArgs) => {
         const parsed = exerciseProgressSchema.safeParse(
@@ -3501,8 +3921,11 @@ For personal records, stalled lifts and sessions per week, use sparky_get_exerci
         if (!parsed.success) {
           return formatZodError(parsed.error);
         }
+        if (!parsed.data.exercise_id && !parsed.data.exercise_name) {
+          return ERRORS.MISSING_PARAMS(['exercise_id (or exercise_name)']);
+        }
         try {
-          const data = await getExerciseProgress(userId, parsed.data);
+          const data = await getExerciseProgress(userId, parsed.data, tz);
           return formatJsonResult(data);
         } catch (error) {
           log(
@@ -3510,6 +3933,9 @@ For personal records, stalled lifts and sessions per week, use sparky_get_exerci
             '[Exercise Tool] sparky_get_exercise_progress error:',
             error
           );
+          if (error instanceof ValidationError) {
+            return ERRORS.VALIDATION(error.message);
+          }
           if (error instanceof Error && error.message.includes('not found')) {
             return ERRORS.NOT_FOUND(
               'Exercise',
@@ -3521,4 +3947,5 @@ For personal records, stalled lifts and sessions per week, use sparky_get_exerci
       },
     }),
   };
+  return tools;
 }

@@ -1,7 +1,15 @@
 import * as TaskManager from 'expo-task-manager';
-import { notifyNewCoachMessages } from './coachNotificationService';
+import {
+  cancelCoachNotifications,
+  coachIdentityReadyVersion,
+  notifyNewCoachMessages,
+  waitForCoachIdentityReady,
+} from './coachNotificationService';
 import * as BackgroundTask from 'expo-background-task';
-import type { FeatureChoicesResponse } from '@workspace/shared';
+import type {
+  ChoiceFeatureKey,
+  FeatureChoicesResponse,
+} from '@workspace/shared';
 import { registerAllOutboxHandlers } from '../offline/handlers';
 import { drainOutbox } from '../offline/syncEngine';
 import { accountGeneration as currentAccountGeneration } from '../offline/accountGeneration';
@@ -38,6 +46,7 @@ import {
   getActiveServerConfigId,
 } from './storage';
 import { queryClient } from '../hooks/queryClient';
+import { noteFastingSeenOffInBackground } from '../hooks/fastingReadGate';
 import { featureChoicesQueryKey } from '../hooks/queryKeys';
 import { refreshHealthSyncCache } from '../hooks/refreshHealthSyncCache';
 import { isBackfillRunning, markSyncInFlight } from './autoSyncCoordinator';
@@ -49,16 +58,30 @@ import {
 } from './medicationReminderService';
 import { retryPendingMedicationActions } from './medicationNotificationHandler';
 import { reconcileOralCareReminders } from './oralCareReminderService';
+import {
+  hasScheduledSymptomNudges,
+  stopSymptomNudges,
+} from './symptomReminderService';
+import {
+  hasStoredFastGoalNotification,
+  stopFastGoalNotifications,
+} from '../hooks/useFasting';
 import { ensureI18nInitialized } from '../localization/i18n';
 import { featureOnState, type FeatureOnState } from '../utils/featureOnState';
 import { getTodayDate } from '../utils/dateUtils';
-import { useAppPreferencesStore } from '../stores/appPreferencesStore';
+import { hasNotificationPermission } from './notifications';
+import { currentServerId } from './notificationServerScope';
+import {
+  useAppPreferencesStore,
+  whenPreferencesHydrated,
+} from '../stores/appPreferencesStore';
 import {
   BACKGROUND_TELEMETRY_BUDGET,
   createTelemetryRunContext,
   type TelemetryRunContext,
 } from './shared/telemetryBudget';
 import { refreshAndroidWidgetsFromServer } from './androidWidgetSyncService';
+import { refreshTrackerWidgetsFromServer } from './trackerWidgetRefresh';
 
 const isAppActive = (): boolean => AppState.currentState === 'active';
 
@@ -180,6 +203,15 @@ const performBackgroundSyncInternal = async (taskId: string): Promise<void> => {
       const message = error instanceof Error ? error.message : String(error);
       addLog(
         `[Background Sync] Android widget refresh failed: ${message}`,
+        'ERROR'
+      );
+    }
+    try {
+      await refreshTrackerWidgetsFromServer();
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      addLog(
+        `[Background Sync] Fasting and medication widget refresh failed: ${message}`,
         'ERROR'
       );
     }
@@ -423,18 +455,6 @@ const runBackgroundSync = async (
           'ERROR'
         );
       }
-
-      // AI coaches (#2013): a message a coach wrote since the last run shows
-      // as a local notification. Its own failures never reach the sync above.
-      try {
-        await notifyNewCoachMessages();
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        await addLog(
-          `[Background Sync] Coach notifications failed: ${message}`,
-          'ERROR'
-        );
-      }
     } finally {
       if (runId != null) {
         healthReadProvider.cancelWaterDeletionRun?.(runId);
@@ -451,7 +471,7 @@ const runBackgroundSync = async (
  * empty query cache, so its own read stands.
  */
 const featureStateChangedSince = (
-  feature: 'medications' | 'oralCare',
+  feature: ChoiceFeatureKey,
   readStartedAt: number,
   featureState: FeatureOnState
 ): boolean => {
@@ -491,10 +511,12 @@ const readFeatureChoices = async (): Promise<FeatureChoicesRead> => {
 
 /**
  * Reconciles the reminders that follow a feature switch (#3487): medication
- * and brushing reminders. The choices are read once, and only when either
- * kind of reminder is wanted; each pass runs even when the other fails.
+ * and brushing reminders, and the fasting goal alerts and symptom episode
+ * nudges (only stopped here). The choices are read once, and only when one of
+ * them is wanted; each pass runs even when another fails.
  */
 const reconcileRemindersInBackground = async (): Promise<void> => {
+  await whenPreferencesHydrated();
   const prefs = useAppPreferencesStore.getState();
   const medicationsWanted =
     prefs.medicationRemindersEnabled && prefs.notificationsEnabled;
@@ -502,6 +524,23 @@ const reconcileRemindersInBackground = async (): Promise<void> => {
   // changed; nothing here schedules them.
   const brushingWanted =
     prefs.oralCareRemindersEnabled && prefs.notificationsEnabled;
+  // Only the app schedules the fasting goal alerts, from the fast it reads; a
+  // run can only stop them, so it looks only while one is on record.
+  const fastingAlertStored =
+    prefs.fastingGoalNotificationsEnabled &&
+    prefs.notificationsEnabled &&
+    (await hasStoredFastGoalNotification());
+  // Only the app brings symptom nudges back (it reads the ongoing episodes);
+  // a run can only stop them, so it looks only while one is scheduled.
+  // Scheduling one never checked a preference, so neither does this.
+  const symptomNudgeScheduled = await hasScheduledSymptomNudges();
+  const coachesEnabled =
+    prefs.coachNotificationsEnabled && prefs.notificationsEnabled;
+  const coachServerId = coachesEnabled ? await currentServerId() : null;
+  const coachesWanted =
+    coachesEnabled &&
+    Boolean(coachServerId) &&
+    (await hasNotificationPermission());
 
   const logFailure = async (kind: string, error: unknown) => {
     const message = error instanceof Error ? error.message : String(error);
@@ -520,7 +559,21 @@ const reconcileRemindersInBackground = async (): Promise<void> => {
       await logFailure('Medication', error);
     }
   }
-  if (!medicationsWanted && !brushingWanted) return;
+  if (!coachesEnabled) {
+    try {
+      await cancelCoachNotifications();
+    } catch (error) {
+      await logFailure('Coach', error);
+    }
+  }
+  if (
+    !medicationsWanted &&
+    !brushingWanted &&
+    !fastingAlertStored &&
+    !symptomNudgeScheduled &&
+    !coachesWanted
+  )
+    return;
   // A run with the app closed has not set up i18n, so the reminders below
   // (and their Android channel names) would be written in English, or with
   // empty texts.
@@ -532,6 +585,10 @@ const reconcileRemindersInBackground = async (): Promise<void> => {
   // and one that runs after a switch to another server does nothing (an
   // unreadable id binds nothing). The reads below follow whichever account
   // is signed in when each one is sent, so the account is taken before them.
+  // Wait for any in-flight identity change / cookie sweep before capturing the
+  // account scope and reading feature choices once for the reminder passes.
+  await waitForCoachIdentityReady();
+  const coachIdentityVersion = coachIdentityReadyVersion();
   const accountGeneration = currentAccountGeneration();
   let serverId: string | null | undefined;
   try {
@@ -561,6 +618,89 @@ const reconcileRemindersInBackground = async (): Promise<void> => {
       await logFailure('Brushing', error);
     }
   }
+  if (fastingAlertStored) {
+    try {
+      await stopFastingGoalAlertsInBackground(read, accountGeneration);
+    } catch (error) {
+      await logFailure('Fasting goal', error);
+    }
+  }
+  if (symptomNudgeScheduled) {
+    try {
+      await stopSymptomNudgesInBackground(read, accountGeneration);
+    } catch (error) {
+      await logFailure('Symptom nudge', error);
+    }
+  }
+  if (coachesWanted && coachServerId) {
+    try {
+      await notifyCoachesInBackground(read, {
+        accountGeneration,
+        serverId: coachServerId,
+        coachIdentityVersion,
+      });
+    } catch (error) {
+      await logFailure('Coach', error);
+    }
+  }
+};
+
+/**
+ * Checks unread coach messages with the run's shared feature-choice read,
+ * yielding to the app whenever the choices changed or the active account/server
+ * switched while earlier reminder passes ran.
+ */
+const notifyCoachesInBackground = async (
+  read: FeatureChoicesRead,
+  bound: {
+    accountGeneration: number;
+    serverId: string;
+    coachIdentityVersion: number;
+  }
+): Promise<void> => {
+  const featureState = featureOnState('aiCoaches', read.response);
+  if (featureState === 'unknown') {
+    await addLog(
+      `[Background Sync] Coach notifications skipped: feature choices could not be read (${read.failure})`,
+      'WARNING'
+    );
+    return;
+  }
+  if (
+    currentAccountGeneration() !== bound.accountGeneration ||
+    (await currentServerId()) !== bound.serverId
+  ) {
+    await addLog(
+      '[Background Sync] Coach notifications left to the app: the account changed during the run',
+      'DEBUG'
+    );
+    return;
+  }
+  if (featureStateChangedSince('aiCoaches', read.startedAt, featureState)) {
+    const activeServerId = await currentServerId();
+    const cached = queryClient.getQueryState<FeatureChoicesResponse | null>(
+      featureChoicesQueryKey
+    );
+    if (
+      cached?.data !== undefined &&
+      featureOnState('aiCoaches', cached.data) === 'off' &&
+      currentAccountGeneration() === bound.accountGeneration &&
+      activeServerId === bound.serverId
+    ) {
+      await cancelCoachNotifications(bound.serverId, bound.accountGeneration);
+    }
+    await addLog(
+      '[Background Sync] Coach notifications left to the app: it read the feature choices again meanwhile',
+      'DEBUG'
+    );
+    return;
+  }
+  await notifyNewCoachMessages({
+    featureChoices: read.response,
+    expectedAccountGeneration: bound.accountGeneration,
+    expectedServerId: bound.serverId,
+    expectedIdentityReadyVersion: bound.coachIdentityVersion,
+  });
 };
 
 /**
@@ -675,6 +815,87 @@ const reconcileBrushingRemindersInBackground = async (
     dismissDelivered: featureState === 'off',
     skipWhenCurrent: true,
   });
+};
+
+/**
+ * The fasting goal alerts follow Fasting in Settings → Features (#3487), so
+ * turning it off on another phone stops them without opening the app: they
+ * are cancelled and those shown are cleared. A run never schedules them, so
+ * on, a state not known, a state the app has read differently since and an
+ * account change during the run all leave them to the app.
+ */
+const stopFastingGoalAlertsInBackground = async (
+  read: FeatureChoicesRead,
+  accountGeneration: number
+): Promise<void> => {
+  const featureState = featureOnState('fasting', read.response);
+  if (featureState === 'unknown') {
+    await addLog(
+      `[Background Sync] Fasting goal alerts left as they are: feature choices could not be read (${read.failure})`,
+      'WARNING'
+    );
+    return;
+  }
+  if (featureState === 'on') return;
+  if (featureStateChangedSince('fasting', read.startedAt, featureState)) {
+    await addLog(
+      '[Background Sync] Fasting goal alerts left to the app: it read the feature choices again meanwhile',
+      'DEBUG'
+    );
+    return;
+  }
+  // The choices were read for the account signed in when the run started.
+  if (currentAccountGeneration() !== accountGeneration) {
+    await addLog(
+      '[Background Sync] Fasting goal alerts left to the app: the account changed during the run',
+      'DEBUG'
+    );
+    return;
+  }
+  // The app, if it runs in this JS runtime, may still have fasting as on in
+  // its cache: it schedules nothing until it has read fasting on again and
+  // then the fast.
+  noteFastingSeenOffInBackground();
+  await stopFastGoalNotifications();
+};
+
+/**
+ * The ongoing symptom episode nudges follow Symptoms in Settings → Features
+ * (#3487), so turning it off on another phone stops them without opening the
+ * app: they are kept on the phone, cancelled, and those shown are cleared. A
+ * run never brings them back (that needs the ongoing episodes, which the app
+ * reads), so on, a state not known, a state the app has read differently
+ * since and an account change during the run all leave them to the app.
+ */
+const stopSymptomNudgesInBackground = async (
+  read: FeatureChoicesRead,
+  accountGeneration: number
+): Promise<void> => {
+  const featureState = featureOnState('symptoms', read.response);
+  if (featureState === 'unknown') {
+    await addLog(
+      `[Background Sync] Symptom nudges left as they are: feature choices could not be read (${read.failure})`,
+      'WARNING'
+    );
+    return;
+  }
+  if (featureState === 'on') return;
+  if (featureStateChangedSince('symptoms', read.startedAt, featureState)) {
+    await addLog(
+      '[Background Sync] Symptom nudges left to the app: it read the feature choices again meanwhile',
+      'DEBUG'
+    );
+    return;
+  }
+  // The choices were read for the account signed in when the run started.
+  if (currentAccountGeneration() !== accountGeneration) {
+    await addLog(
+      '[Background Sync] Symptom nudges left to the app: the account changed during the run',
+      'DEBUG'
+    );
+    return;
+  }
+  await stopSymptomNudges();
 };
 
 TaskManager.defineTask(BACKGROUND_TASK_NAME, async () => {

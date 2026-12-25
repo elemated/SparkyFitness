@@ -36,6 +36,12 @@ SparkyFitness, kendi sunucunuzda barındırılan bir fitness takip platformudur 
 
 Sağlık verilerini üçüncü taraf hizmetlere bağımlı olmadan, sizin kontrol ettiğiniz altyapıda depolar ve yönetir.
 
+**Canlı demo:** Hiçbir şey kurmadan SparkyFitness'ı [demo.sparkyfitness.com](https://demo.sparkyfitness.com/) adresinde deneyin.
+
+## Home Assistant
+
+Bugünün kalorilerini, makrolarını, antrenmanlarını ve daha fazlasını [Home Assistant](https://www.home-assistant.io/) içinde gösterin; otomasyonlarınızdan su, ilaç, diş fırçalama ve kilo kaydedin. Çalışan bir SparkyFitness sunucusu ve bir API anahtarı gerekir. [Kurulum kılavuzuna](https://codewithcj.github.io/SparkyFitness/features/home-assistant) bakın.
+
 ## Temel Özellikler
 
 - Beslenme, egzersiz, su tüketimi, uyku, oruç, ruh hali ve vücut ölçüsü takibi
@@ -88,6 +94,7 @@ SparkyFitness; sağlık, beslenme ve fitness alanlarında harici platformlar, gi
 - **Oura**
 - **Withings**
 - **COROS**
+- **Huawei Health** (test edilmedi)
 - **Amazfit / Zepp** (deneysel, ZeppBridge üzerinden)
 
 ### Antrenmanlar ve Aktivite Takibi
@@ -99,13 +106,15 @@ SparkyFitness; sağlık, beslenme ve fitness alanlarında harici platformlar, gi
 
 ### Gıda ve Beslenme Veritabanları
 
+Uygulamada on üç sağlayıcı kullanılabilir: aşağıdaki veritabanları (Nutritionix hariç) ile Tarif Yöneticileri altındaki Mealie ve Tandoor.
+
 - **Open Food Facts**
 - **USDA FoodData Central**
 - **CookTool** (USDA referans malzemeleri)
 - **NutrientGraph** (USDA ve Fransız CIQUAL veri setlerini içeren çok dilli graf veritabanı)
 - **food-info.org** (gıda bileşimi paneli)
 - **FatSecret**
-- **Nutritionix**
+- **Nutritionix** (eski; etkin bir Nutritionix sağlayıcısının zaten yapılandırıldığı yerde hâlâ aranabilir, 13'e dahil değildir)
 - **Swiss Food Database**
 - **Canadian Nutrient File (Health Canada)**
 - **Swedish Food Agency (Livsmedelsverket)**

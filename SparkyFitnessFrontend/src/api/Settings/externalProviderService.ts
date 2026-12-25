@@ -7,7 +7,12 @@ import type {
 import { ExternalDataProvider } from '@/pages/Settings/ExternalProviderSettings';
 import { apiCall, HttpApiError } from '@/api/api';
 import { DataProvider } from '@/types/settings';
-import { ExternalProviderTypes, CorosSyncResult } from '@workspace/shared';
+import {
+  ExternalProviderTypes,
+  type CorosSyncResult,
+  type GarminManualSyncResponse,
+} from '@workspace/shared';
+import { postManualSync } from '@/api/manualSyncRequest';
 
 export const getExternalDataProviders = async (): Promise<DataProvider[]> => {
   return apiCall('/external-providers', {
@@ -83,6 +88,7 @@ export const createExternalProvider = async (
         'garmin',
         'fitbit',
         'oura',
+        'huawei',
         'googlehealth',
         'strava',
         'polar',
@@ -144,10 +150,7 @@ export const handleManualSync = async (
   mock?: SyncMockOptions
 ) => {
   try {
-    await apiCall(`/withings/sync`, {
-      method: 'POST',
-      body: JSON.stringify({ startDate, endDate, ...mock }),
-    });
+    await postManualSync('withings', undefined, { startDate, endDate, mock });
   } catch (error: unknown) {
     console.error('Error initiating manual sync:', error);
     throw error;
@@ -177,13 +180,7 @@ export const handleDisconnectGarmin = async () => {
  * A manual Garmin sync answers 200 even when phases failed; `failedPhases`
  * names them and `serviceUnreachable` says the Garmin microservice was down.
  */
-export interface GarminManualSyncResponse {
-  health: Record<string, unknown> | null;
-  activities: Record<string, unknown> | null;
-  nutrition: Record<string, unknown> | null;
-  failedPhases: string[];
-  serviceUnreachable: boolean;
-}
+export type { GarminManualSyncResponse };
 
 export const handleManualSyncGarmin = async (
   startDate?: string,
@@ -192,13 +189,11 @@ export const handleManualSyncGarmin = async (
 ): Promise<GarminManualSyncResponse> => {
   try {
     // Call the simplified sync endpoint.
-    return await apiCall<GarminManualSyncResponse>(
-      `/integrations/garmin/sync`,
-      {
-        method: 'POST',
-        body: JSON.stringify({ startDate, endDate, ...mock }),
-      }
-    );
+    return await postManualSync<GarminManualSyncResponse>('garmin', undefined, {
+      startDate,
+      endDate,
+      mock,
+    });
   } catch (error: unknown) {
     console.error('Error initiating manual Garmin sync:', error);
     throw error;
@@ -245,10 +240,7 @@ export const handleManualSyncFitbit = async (
   mock?: SyncMockOptions
 ) => {
   try {
-    await apiCall(`/integrations/fitbit/sync`, {
-      method: 'POST',
-      body: JSON.stringify({ startDate, endDate, ...mock }),
-    });
+    await postManualSync('fitbit', undefined, { startDate, endDate, mock });
   } catch (error: unknown) {
     console.error('Error initiating manual Fitbit sync:', error);
     throw error;
@@ -299,12 +291,60 @@ export const handleManualSyncOura = async (
   mock?: SyncMockOptions
 ) => {
   try {
-    await apiCall(`/integrations/oura/sync`, {
-      method: 'POST',
-      body: JSON.stringify({ startDate, endDate, ...mock }),
-    });
+    await postManualSync('oura', undefined, { startDate, endDate, mock });
   } catch (error: unknown) {
     console.error('Error initiating manual Oura sync:', error);
+    throw error;
+  }
+};
+
+export const handleConnectHuawei = async () => {
+  try {
+    const redirectUri = `${window.location.origin}/huawei/callback`;
+    const response = await apiCall(
+      `/integrations/huawei/authorize?redirect_uri=${encodeURIComponent(redirectUri)}`,
+      {
+        method: 'GET',
+      }
+    );
+    if (response && response.authUrl) {
+      window.location.href = response.authUrl;
+    } else {
+      throw new Error('Failed to get Huawei authorization URL.');
+    }
+  } catch (error: unknown) {
+    console.error('Error connecting to Huawei:', error);
+    throw error;
+  }
+};
+
+export const handleDisconnectHuawei = async () => {
+  if (
+    !confirm(
+      'Are you sure you want to disconnect from Huawei Health? This will revoke access and delete all associated tokens.'
+    )
+  )
+    return;
+
+  try {
+    await apiCall(`/integrations/huawei/disconnect`, {
+      method: 'POST',
+    });
+  } catch (error: unknown) {
+    console.error('Error disconnecting from Huawei:', error);
+    throw error;
+  }
+};
+
+export const handleManualSyncHuawei = async (
+  startDate?: string,
+  endDate?: string,
+  mock?: SyncMockOptions
+) => {
+  try {
+    await postManualSync('huawei', undefined, { startDate, endDate, mock });
+  } catch (error: unknown) {
+    console.error('Error initiating manual Huawei sync:', error);
     throw error;
   }
 };
@@ -352,10 +392,7 @@ export const handleManualSyncPolar = async (
   mock?: SyncMockOptions
 ) => {
   try {
-    await apiCall(`/integrations/polar/sync`, {
-      method: 'POST',
-      body: JSON.stringify({ providerId, startDate, endDate, ...mock }),
-    });
+    await postManualSync('polar', providerId, { startDate, endDate, mock });
   } catch (error: unknown) {
     console.error('Error initiating manual Polar sync:', error);
     throw error;
@@ -408,15 +445,15 @@ export const handleManualSyncCoros = async (options: {
   mock?: SyncMockOptions;
 }): Promise<CorosSyncResult> => {
   try {
-    return await apiCall<CorosSyncResult>(`/integrations/coros/sync`, {
-      method: 'POST',
-      body: JSON.stringify({
-        providerId: options.providerId,
+    return await postManualSync<CorosSyncResult>(
+      'coros_mcp',
+      options.providerId,
+      {
         startDate: options.startDate,
         endDate: options.endDate,
-        ...options.mock,
-      }),
-    });
+        mock: options.mock,
+      }
+    );
   } catch (error: unknown) {
     console.error('Error initiating manual COROS sync:', error);
     throw error;
@@ -481,10 +518,7 @@ export const handleManualSyncStrava = async (
   mock?: SyncMockOptions
 ) => {
   try {
-    await apiCall(`/integrations/strava/sync`, {
-      method: 'POST',
-      body: JSON.stringify({ startDate, endDate, ...mock }),
-    });
+    await postManualSync('strava', undefined, { startDate, endDate, mock });
   } catch (error: unknown) {
     console.error('Error initiating manual Strava sync:', error);
     throw error;
@@ -547,9 +581,10 @@ export const handleManualSyncGoogleHealth = async (
 ) => {
   try {
     const lastSyncBefore = await fetchGoogleHealthLastSyncAt();
-    await apiCall(`/integrations/googlehealth/sync`, {
-      method: 'POST',
-      body: JSON.stringify({ startDate, endDate, ...mock }),
+    await postManualSync('googlehealth', undefined, {
+      startDate,
+      endDate,
+      mock,
     });
     const deadline = Date.now() + GOOGLE_HEALTH_SYNC_TIMEOUT_MS;
     while (Date.now() < deadline) {
@@ -625,6 +660,10 @@ const fetchFitbitStatus = async (): Promise<OAuthStatusResponse> => {
 
 const fetchOuraStatus = async (): Promise<OAuthStatusResponse> => {
   return apiCall('/integrations/oura/status');
+};
+
+const fetchHuaweiStatus = async (): Promise<OAuthStatusResponse> => {
+  return apiCall('/integrations/huawei/status');
 };
 
 const fetchPolarStatus = async (
@@ -792,6 +831,14 @@ export const getEnrichedProviders = async (): Promise<
               const status = await fetchOuraStatus();
               enriched.oura_last_sync_at = status.lastSyncAt;
               enriched.oura_token_expires = status.tokenExpiresAt;
+            }
+            break;
+          }
+          case 'huawei': {
+            if (provider.has_token) {
+              const status = await fetchHuaweiStatus();
+              enriched.huawei_last_sync_at = status.lastSyncAt;
+              enriched.huawei_token_expires = status.tokenExpiresAt;
             }
             break;
           }

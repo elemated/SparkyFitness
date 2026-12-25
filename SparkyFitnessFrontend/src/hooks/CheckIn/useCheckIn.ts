@@ -5,6 +5,7 @@ import {
   loadCustomCategories,
   fetchRecentCustomMeasurements,
   fetchRecentStandardMeasurements,
+  fetchFirstMeasurementDay,
   deleteCustomMeasurement,
   updateCheckInMeasurementField,
   loadLatestCheckInMeasurements,
@@ -17,6 +18,8 @@ import {
   createCustomCategory,
 } from '@/api/CheckIn/checkInService';
 import { checkInKeys } from '@/api/keys/checkin';
+import { routinesKeys } from '@/api/keys/routines';
+import { onboardingKeys } from '@/api/keys/onboarding';
 import { dailyProgressKeys } from '@/api/keys/diary';
 import { reportKeys } from '@/api/keys/reports';
 
@@ -47,13 +50,32 @@ export const useRecentCustomMeasurements = () => {
   });
 };
 
+/** First day with a check-in or custom measurement, for the Reports "All time" range. */
+export const useFirstMeasurementDay = (
+  userId: string | undefined,
+  enabled: boolean
+) =>
+  useQuery({
+    queryKey: checkInKeys.firstMeasurementDay(userId),
+    queryFn: fetchFirstMeasurementDay,
+    enabled: enabled && !!userId,
+    meta: {
+      errorMessage: i18n.t(
+        'reports.firstMeasurementDayError',
+        'Could not find your first measurement.'
+      ),
+    },
+  });
+
 export const useRecentStandardMeasurements = (
   startDate: string,
-  endDate: string
+  endDate: string,
+  enabled = true
 ) => {
   return useQuery({
     queryKey: checkInKeys.recentStandard(startDate, endDate),
     queryFn: () => fetchRecentStandardMeasurements(startDate, endDate),
+    enabled,
     meta: {
       errorMessage: i18n.t(
         'checkIn.failedToLoadRecentStandard',
@@ -63,16 +85,27 @@ export const useRecentStandardMeasurements = (
   });
 };
 
-export const useLatestCheckInMeasurements = (date: string) => {
+/**
+ * `silent` is for a page that can do without these values, such as Reports: a
+ * failed read shows no toast.
+ */
+export const useLatestCheckInMeasurements = (
+  date: string,
+  { enabled = true, silent = false } = {}
+) => {
   return useQuery({
     queryKey: checkInKeys.latestCheckIn(date),
-    queryFn: () => loadLatestCheckInMeasurements(date),
-    meta: {
-      errorMessage: i18n.t(
-        'checkIn.failedToLoadExistingCheckIn',
-        'Failed to load existing check-in data.'
-      ),
-    },
+    queryFn: () =>
+      loadLatestCheckInMeasurements(date, { suppressErrorToast: silent }),
+    enabled,
+    meta: silent
+      ? undefined
+      : {
+          errorMessage: i18n.t(
+            'checkIn.failedToLoadExistingCheckIn',
+            'Failed to load existing check-in data.'
+          ),
+        },
   });
 };
 
@@ -144,6 +177,7 @@ export const useDeleteCustomMeasurementMutation = () => {
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['glucoseContext'] });
       queryClient.invalidateQueries({ queryKey: checkInKeys.all });
+      queryClient.invalidateQueries({ queryKey: routinesKeys.all });
       queryClient.invalidateQueries({ queryKey: dailyProgressKeys.all });
     },
     meta: {
@@ -168,6 +202,10 @@ export const useUpdateCheckInMeasurementFieldMutation = () => {
       queryClient.invalidateQueries({ queryKey: checkInKeys.all });
       queryClient.invalidateQueries({ queryKey: dailyProgressKeys.all });
       queryClient.invalidateQueries({ queryKey: reportKeys.all });
+      // The goal weight plan is built from the weigh-in trend.
+      queryClient.invalidateQueries({
+        queryKey: onboardingKeys.goalWeightPlan(),
+      });
     },
     meta: {
       errorMessage: t(
@@ -191,6 +229,9 @@ export const useSaveCheckInMeasurementsMutation = () => {
       queryClient.invalidateQueries({ queryKey: checkInKeys.all });
       queryClient.invalidateQueries({ queryKey: dailyProgressKeys.all });
       queryClient.invalidateQueries({ queryKey: reportKeys.all });
+      queryClient.invalidateQueries({
+        queryKey: onboardingKeys.goalWeightPlan(),
+      });
     },
     meta: {
       errorMessage: t(
@@ -212,6 +253,7 @@ export const useSaveCustomMeasurementMutation = () => {
     mutationFn: saveCustomMeasurement,
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['glucoseContext'] });
+      queryClient.invalidateQueries({ queryKey: routinesKeys.all });
       return queryClient.invalidateQueries({ queryKey: checkInKeys.all });
     },
     meta: {

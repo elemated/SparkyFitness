@@ -4,6 +4,7 @@ import {
   scaleMax,
   symptomEntryDays,
 } from '@workspace/shared';
+import WaitingMark from '../components/WaitingMark';
 import { useState, useMemo } from 'react';
 import {
   View,
@@ -473,6 +474,7 @@ export default function SymptomHistoryScreen({ navigation }: Props) {
                     {item.symptom_name_snapshot ||
                       t('symptoms.symptom', { defaultValue: 'Symptom' })}
                   </Text>
+                  <WaitingMark entry={item} />
                   <Text className="text-xs text-text-muted">
                     {item.entry_date}
                     {item.started_at &&
@@ -491,6 +493,16 @@ export default function SymptomHistoryScreen({ navigation }: Props) {
 
               {/* Tags summary */}
               <View className="flex-row flex-wrap gap-1 pt-1">
+                {item.bristol_type != null && (
+                  <View className="bg-raised px-2 py-0.5 rounded-md">
+                    <Text className="text-[11px] text-text-muted">
+                      {t('symptoms.bristol.label', {
+                        defaultValue: 'Bristol T{{n}}',
+                        n: item.bristol_type,
+                      })}
+                    </Text>
+                  </View>
+                )}
                 {item.body_locations?.map((loc) => (
                   <View key={loc} className="bg-raised px-2 py-0.5 rounded-md">
                     <Text className="text-[11px] text-text-muted">{loc}</Text>
@@ -535,7 +547,7 @@ export default function SymptomHistoryScreen({ navigation }: Props) {
       {/* FAB to log symptom */}
       <TouchableOpacity
         onPress={() => navigation.navigate('SymptomLog')}
-        className="absolute bottom-6 right-6 bg-accent-primary w-14 h-14 rounded-full items-center justify-center shadow-lg border border-white/20"
+        className="absolute bottom-6 right-6 bg-accent-fill w-14 h-14 rounded-full items-center justify-center shadow-lg border border-white/20"
       >
         <Icon name="add" size={24} color="#ffffff" />
       </TouchableOpacity>

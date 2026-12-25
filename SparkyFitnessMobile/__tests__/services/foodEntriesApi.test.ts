@@ -1,8 +1,10 @@
+import { getDeviceTimezone } from '../../src/utils/dateUtils';
 import {
   createFoodEntry,
   updateFoodEntry,
   deleteFoodEntry,
   copyFoodEntries,
+  copyFoodEntriesFromYesterday,
   copyReviewedFoodEntriesFromUser,
   copySelectedFoodEntriesFromUser,
   copyReviewedFoodEntriesToUser,
@@ -12,6 +14,7 @@ import {
   calculateCarbs,
   calculateFat,
   calculateFiber,
+  fetchLastLoggedPortion,
 } from '../../src/services/api/foodEntriesApi';
 import type {
   CreateFoodEntryPayload,
@@ -549,6 +552,29 @@ describe('foodEntriesApi', () => {
       targetMealType: 'lunch',
     };
 
+    test('sends the device timezone for both current-time copy actions', async () => {
+      mockGetActiveServerConfig.mockResolvedValue(testConfig);
+      mockFetch.mockResolvedValue({ ok: true, json: async () => [] });
+      const yesterday = { mealType: 'lunch', targetDate: payload.targetDate };
+      await copyFoodEntries({ ...payload, useCurrentTime: true });
+      await copyFoodEntriesFromYesterday({
+        ...yesterday,
+        useCurrentTime: true,
+      });
+      for (const body of [payload, yesterday]) {
+        expect(mockFetch).toHaveBeenCalledWith(
+          expect.any(String),
+          expect.objectContaining({
+            body: JSON.stringify({
+              ...body,
+              useCurrentTime: true,
+              copyTimezone: getDeviceTimezone(),
+            }),
+          })
+        );
+      }
+    });
+
     test('sends POST to /api/food-entries/copy with JSON body', async () => {
       mockGetActiveServerConfig.mockResolvedValue(testConfig);
       mockFetch.mockResolvedValue({
@@ -691,6 +717,63 @@ describe('foodEntriesApi', () => {
           body: JSON.stringify(selectedPayload),
         })
       );
+    });
+  });
+
+  describe('fetchLastLoggedPortion', () => {
+    const testConfig: ServerConfig = {
+      id: 'test-id',
+      url: 'https://example.com',
+      apiKey: 'test-api-key-12345',
+    };
+
+    test('reads the amount and unit last logged for the food', async () => {
+      const portion = { quantity: 2.5, unit: 'cup', variant_id: 'var-1' };
+      mockGetActiveServerConfig.mockResolvedValue(testConfig);
+      mockFetch.mockResolvedValue({
+        ok: true,
+        json: () => Promise.resolve(portion),
+      });
+
+      const result = await fetchLastLoggedPortion('food-1');
+
+      expect(result).toEqual(portion);
+      expect(mockFetch).toHaveBeenCalledWith(
+        'https://example.com/api/food-entries/last-portion/food-1',
+        expect.objectContaining({ method: 'GET' })
+      );
+    });
+
+    test('reads a food never logged on its own (null body) as null', async () => {
+      mockGetActiveServerConfig.mockResolvedValue(testConfig);
+      mockFetch.mockResolvedValue({
+        ok: true,
+        json: () => Promise.resolve(null),
+      });
+
+      await expect(fetchLastLoggedPortion('food-1')).resolves.toBeNull();
+    });
+
+    test('reads a server without the endpoint (404) as null', async () => {
+      mockGetActiveServerConfig.mockResolvedValue(testConfig);
+      mockFetch.mockResolvedValue({
+        ok: false,
+        status: 404,
+        text: () => Promise.resolve('Not Found'),
+      });
+
+      await expect(fetchLastLoggedPortion('food-1')).resolves.toBeNull();
+    });
+
+    test('lets any other failure through, so the screen keeps its normal start', async () => {
+      mockGetActiveServerConfig.mockResolvedValue(testConfig);
+      mockFetch.mockResolvedValue({
+        ok: false,
+        status: 500,
+        text: () => Promise.resolve('boom'),
+      });
+
+      await expect(fetchLastLoggedPortion('food-1')).rejects.toThrow();
     });
   });
 });

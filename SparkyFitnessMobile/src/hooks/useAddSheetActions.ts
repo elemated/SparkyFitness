@@ -180,6 +180,15 @@ export function useAddSheetActions({
     navigateFromSheet('FoodScan', { date });
   }, [getActiveDiaryDate, navigateFromSheet]);
 
+  const handleDescribeMeal = useCallback(() => {
+    const date =
+      getActiveDiaryDate() ?? useDiaryDateStore.getState().selectedDate;
+    navigateFromSheet('FoodPhotoFlow', {
+      screen: 'Describe',
+      params: { date },
+    });
+  }, [getActiveDiaryDate, navigateFromSheet]);
+
   const checkServerConnected = useCallback(
     (message: string, defaultMessage: string): boolean => {
       const isConnected = queryClient.getQueryData(serverConnectionQueryKey);
@@ -369,6 +378,10 @@ export function useAddSheetActions({
     navigateFromSheet('Chat');
   }, [navigateFromSheet]);
 
+  const handleAddJournal = useCallback(() => {
+    navigateFromSheet('Journal');
+  }, [navigateFromSheet]);
+
   // Cycle can be on before its setup is done (Settings → Features turns it on
   // without it), so the row sends that person to the setup, as the Dashboard
   // card and the hub do, instead of logging without a mode or lengths.
@@ -445,6 +458,7 @@ export function useAddSheetActions({
     getLastActiveTab,
     handleAddFood,
     handleBarcodeScan,
+    handleDescribeMeal,
     handleStartWorkout,
     handleLogWorkout,
     handleAddActivity,
@@ -458,6 +472,7 @@ export function useAddSheetActions({
     handleCopyFromYesterday,
     handleRecordActivity,
     handleAskSparky,
+    handleAddJournal,
     handleOpenCycle,
     handleSyncHealthData,
     handleAddSheetDismissWithoutAction,
