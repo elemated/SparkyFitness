@@ -110,171 +110,6 @@ beforeEach(() => {
   tools = buildExerciseTools(USER, 'UTC');
 });
 
-describe('update_exercise', () => {
-  it('returns the candidates and changes nothing when the name is ambiguous', async () => {
-    vi.mocked(exerciseService.searchExercises).mockResolvedValue([
-      { id: EX_ID, name: 'Bench Press', user_id: USER, category: 'Strength' },
-      { id: EX_ID_2, name: 'bench press', user_id: null, category: 'Strength' },
-      { id: 'other', name: 'Bench Press Incline', user_id: USER },
-    ]);
-
-    const result = await run({
-      action: 'update_exercise',
-      exercise_name: 'Bench Press',
-      calories_per_hour: 450,
-      confirmed: true,
-    });
-
-    expect(result).toBe(
-      'Several exercises are named "Bench Press":\n' +
-        `- Bench Press (ID: ${EX_ID}, yours, Strength)\n` +
-        `- bench press (ID: ${EX_ID_2}, System, Strength)\n\n` +
-        'Ask the user which one they mean, then call update_exercise again with its exercise_id. Nothing was changed.'
-    );
-    expect(exerciseService.getExerciseById).not.toHaveBeenCalled();
-    expectNoWrites();
-  });
-
-  it('resolves a single exact name match', async () => {
-    vi.mocked(exerciseService.searchExercises).mockResolvedValue([
-      { id: EX_ID, name: 'Bench Press', user_id: USER },
-      { id: 'other', name: 'Bench Press Incline', user_id: USER },
-    ]);
-    givenOwnedExercise();
-
-    const result = await run({
-      action: 'update_exercise',
-      exercise_name: 'bench press',
-      calories_per_hour: 450,
-    });
-
-    expect(exerciseService.getExerciseById).toHaveBeenCalledWith(USER, EX_ID);
-    expect(result).toContain('Preview of changes to "Bench Press"');
-  });
-
-  it('previews before/after without writing when not confirmed', async () => {
-    givenOwnedExercise();
-
-    const result = await run({
-      action: 'update_exercise',
-      exercise_id: EX_ID,
-      category: 'Strength',
-      calories_per_hour: 450,
-      equipment: 'Barbell, Bench',
-    });
-
-    expect(result).toBe(
-      `Preview of changes to "Bench Press" (ID: ${EX_ID}):\n` +
-        '- calories_per_hour: 300 → 450\n' +
-        '- equipment: Barbell → Barbell, Bench\n\n' +
-        'Diary entries keep their own copy of the exercise and are not changed by this. ' +
-        'Confirm with the user first. If they agree, call update_exercise again with the same fields and confirmed=true. Nothing was changed.'
-    );
-    expectNoWrites();
-  });
-
-  it('applies only the changed fields when confirmed and never touches diary entries', async () => {
-    givenOwnedExercise();
-    vi.mocked(exerciseService.updateExercise).mockResolvedValue({
-      ...OWNED_ROW,
-      name: 'Flat Bench Press',
-      calories_per_hour: '450',
-      primary_muscles: '["chest","triceps"]',
-    });
-
-    const result = await run({
-      action: 'update_exercise',
-      exercise_id: EX_ID,
-      confirmed: true,
-      name: 'Flat Bench Press',
-      category: 'Strength',
-      calories_per_hour: 450,
-      primary_muscles: ['chest', 'triceps'],
-    });
-
-    expect(exerciseService.updateExercise).toHaveBeenCalledWith(USER, EX_ID, {
-      name: 'Flat Bench Press',
-      calories_per_hour: 450,
-      primary_muscles: ['chest', 'triceps'],
-    });
-    expect(result).toBe(
-      `✅ Exercise "Flat Bench Press" updated (ID: ${EX_ID}):\n` +
-        '- name: Bench Press → Flat Bench Press\n' +
-        '- calories_per_hour: 300 → 450\n' +
-        '- primary_muscles: chest → chest, triceps\n\n' +
-        'Diary entries were not changed. To copy the new name or calories per hour onto logged entries, use sync_exercise_entries.'
-    );
-    expect(syncExerciseEntriesWithExercise).not.toHaveBeenCalled();
-    expect(getExerciseEntrySyncPreview).not.toHaveBeenCalled();
-  });
-
-  it.each([
-    [null, false, 'a built-in System exercise'],
-    ['someone-else', true, 'a public exercise shared by another user'],
-    ['someone-else', false, 'shared with you by another user'],
-  ])(
-    'refuses an exercise owned by %s (public=%s) even when confirmed',
-    async (owner, isPublic, kind) => {
-      vi.mocked(exerciseService.getExerciseById).mockResolvedValue({
-        ...OWNED_ROW,
-        user_id: owner,
-        shared_with_public: isPublic,
-      });
-      vi.mocked(exerciseDb.getExerciseOwnerId).mockResolvedValue(owner);
-
-      const result = await run({
-        action: 'update_exercise',
-        exercise_id: EX_ID,
-        calories_per_hour: 450,
-        confirmed: true,
-      });
-
-      expect(result).toBe(
-        `Error [FORBIDDEN]: "Bench Press" is ${kind}. Only exercises you own can be changed. Use duplicate_exercise to make your own copy and edit that instead. Nothing was changed.`
-      );
-      expectNoWrites();
-    }
-  );
-
-  it('reports when the values already match', async () => {
-    givenOwnedExercise();
-    const result = await run({
-      action: 'update_exercise',
-      exercise_id: EX_ID,
-      calories_per_hour: 300,
-      equipment: ['Barbell'],
-      confirmed: true,
-    });
-    expect(result).toBe(
-      '"Bench Press" already has these values. Nothing was changed.'
-    );
-    expectNoWrites();
-  });
-
-  it('requires at least one field', async () => {
-    givenOwnedExercise();
-    const result = await run({ action: 'update_exercise', exercise_id: EX_ID });
-    expect(result).toMatch(/^Error \[VALIDATION\]: Provide at least one field/);
-    expectNoWrites();
-  });
-
-  it('returns NOT_FOUND for an unknown id', async () => {
-    vi.mocked(exerciseService.getExerciseById).mockRejectedValue(
-      new Error('Exercise not found.')
-    );
-    const result = await run({
-      action: 'update_exercise',
-      exercise_id: EX_ID,
-      name: 'X',
-      confirmed: true,
-    });
-    expect(result).toBe(
-      `Error [NOT_FOUND]: Exercise with ID '${EX_ID}' not found.\n\nSuggestion: Check the ID and try again.`
-    );
-    expectNoWrites();
-  });
-});
-
 describe('sync_exercise_entries', () => {
   it('previews entry count and calorie totals without writing', async () => {
     givenOwnedExercise({ ...OWNED_ROW, calories_per_hour: '400' });
@@ -673,7 +508,7 @@ describe('remove_exercise_image', () => {
       confirmed: true,
     });
     expect(result).toBe(
-      'Error [VALIDATION]: The images on "Bench Press" changed in the meantime. Call get_exercise_details again to see the current list. Nothing was changed.'
+      'Error [VALIDATION]: The images on "Bench Press" changed in the meantime. Call sparky_get_exercise_details again to see the current list. Nothing was changed.'
     );
   });
 
@@ -696,59 +531,17 @@ describe('remove_exercise_image', () => {
   });
 });
 
-describe('get_exercise_details images', () => {
+describe('sparky_get_exercise_details images', () => {
   it('lists each image with its index and path', async () => {
-    vi.mocked(exerciseService.getExerciseById).mockResolvedValue({
-      ...OWNED_ROW,
-      instructions: null,
-    });
-    const result = await run({
-      action: 'get_exercise_details',
-      exercise_id: EX_ID,
-    });
-    expect(result).toContain(
-      '#### Images (index: path)\n' +
-        '- [0] /uploads/exercises/a.png\n' +
-        '- [1] /uploads/exercises/b.png\n'
+    vi.mocked(exerciseService.searchExercises).mockResolvedValue([OWNED_ROW]);
+    const result = await tools.sparky_get_exercise_details.execute!(
+      { exercise_name: 'Bench Press' },
+      opts
     );
-  });
-});
-
-describe('update_exercise extra fields', () => {
-  it('previews and applies modality, level, force, mechanic and instructions', async () => {
-    givenOwnedExercise();
-    vi.mocked(exerciseService.updateExercise).mockResolvedValue({
-      ...OWNED_ROW,
-      modality: 'reps_only',
-      level: 'beginner',
-      force: 'static',
-      mechanic: 'isolation',
-      instructions: '["Hold","Breathe"]',
-    });
-    const fields = {
-      action: 'update_exercise',
-      exercise_id: EX_ID,
-      modality: 'reps_only',
-      level: 'beginner',
-      force: 'static',
-      mechanic: 'isolation',
-      instructions: 'Hold, with a flat back\nBreathe',
-    };
-    const preview = await run(fields);
-    expect(preview).toContain('- modality: weight_reps → reps_only');
-    expect(preview).toContain(
-      '- instructions: (none) → Hold, with a flat back, Breathe'
-    );
-    expect(exerciseService.updateExercise).not.toHaveBeenCalled();
-
-    await run({ ...fields, confirmed: true });
-    expect(exerciseService.updateExercise).toHaveBeenCalledWith(USER, EX_ID, {
-      modality: 'reps_only',
-      level: 'beginner',
-      force: 'static',
-      mechanic: 'isolation',
-      instructions: ['Hold, with a flat back', 'Breathe'],
-    });
+    expect(JSON.parse(result as string).images).toEqual([
+      '[0] /uploads/exercises/a.png',
+      '[1] /uploads/exercises/b.png',
+    ]);
   });
 });
 
@@ -856,35 +649,26 @@ describe('delete_exercise', () => {
     expect(result).toContain('Only exercises you own can be changed');
     expect(exerciseService.deleteExercise).not.toHaveBeenCalled();
   });
-});
 
-describe('update_exercise value checks', () => {
-  it('normalizes case and rejects unknown level, force and mechanic values', async () => {
-    givenOwnedExercise();
-    const ok = await run({
-      action: 'update_exercise',
-      exercise_id: EX_ID,
-      level: 'Beginner',
-      force: 'PUSH',
-      mechanic: 'Compound',
-    });
-    expect(ok).toContain('- level: (none) → beginner');
-    const bad = await run({
-      action: 'update_exercise',
-      exercise_id: EX_ID,
-      level: 'advanced',
-    });
-    expect(bad).not.toContain('Preview of changes');
-    expect(exerciseService.updateExercise).not.toHaveBeenCalled();
-  });
+  it('returns the candidates and changes nothing when the name is ambiguous', async () => {
+    vi.mocked(exerciseService.searchExercises).mockResolvedValue([
+      { id: EX_ID, name: 'Bench Press', user_id: USER, category: 'Strength' },
+      { id: EX_ID_2, name: 'bench press', user_id: null, category: 'Strength' },
+      { id: 'other', name: 'Bench Press Incline', user_id: USER },
+    ]);
 
-  it('accepts instructions as an array without splitting commas', async () => {
-    givenOwnedExercise();
     const result = await run({
-      action: 'update_exercise',
-      exercise_id: EX_ID,
-      instructions: ['Stand, feet shoulder wide', 'Lift'],
+      action: 'delete_exercise',
+      exercise_name: 'Bench Press',
+      confirmed: true,
     });
-    expect(result).toContain('Stand, feet shoulder wide, Lift');
+
+    expect(result).toBe(
+      'Several exercises are named "Bench Press":\n' +
+        `- Bench Press (ID: ${EX_ID}, yours, Strength)\n` +
+        `- bench press (ID: ${EX_ID_2}, System, Strength)\n\n` +
+        'Ask the user which one they mean, then call delete_exercise again with its exercise_id. Nothing was changed.'
+    );
+    expect(exerciseService.deleteExercise).not.toHaveBeenCalled();
   });
 });

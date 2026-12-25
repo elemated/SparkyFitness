@@ -46,6 +46,20 @@ jest.mock('../../src/hooks/invalidateExerciseCache', () => ({
   invalidateExerciseCache: jest.fn(),
 }));
 
+// Warm-ups read the bar weight; the standard set stands in for the server's.
+jest.mock('../../src/hooks/usePlateInventory', () => {
+  const { presetInventory } = jest.requireActual('@workspace/shared');
+  return {
+    usePlateInventory: (unit: 'kg' | 'lbs') => ({
+      inventory: presetInventory(unit),
+      hasSaved: false,
+      isLoading: false,
+      isError: false,
+      refetch: jest.fn(),
+    }),
+  };
+});
+
 jest.mock('../../src/hooks/syncExerciseSessionInCache', () => ({
   syncExerciseSessionInCache: jest.fn(),
 }));
@@ -455,8 +469,8 @@ describe('ActiveWorkoutScreen workout-plan end-to-end save', () => {
     const { getByText } = renderScreen();
     await pressEndWorkout(getByText);
 
-    // The failure alert is shown, not the celebration.
-    expect(lastAlertTitle()).toBe('Could not save your workout');
+    // The conflict alert is shown, not the celebration.
+    expect(lastAlertTitle()).toBe('Workout changed elsewhere');
     expect(mockReplace).not.toHaveBeenCalled();
     expect(navigation.goBack).not.toHaveBeenCalled();
 

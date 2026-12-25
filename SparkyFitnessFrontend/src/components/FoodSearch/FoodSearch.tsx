@@ -22,6 +22,7 @@ import {
   Filter,
 } from 'lucide-react';
 import { useAuth } from '@/hooks/useAuth';
+import { isRecipeImportProviderType, parseBarcode } from '@workspace/shared';
 import { useActiveUser } from '@/contexts/ActiveUserContext';
 import { toast } from '@/hooks/use-toast';
 import { usePreferences } from '@/contexts/PreferencesContext';
@@ -119,6 +120,8 @@ interface EnhancedFoodSearchProps {
   hideMealTab?: boolean;
   mealType?: string;
   allowRecipeImport?: boolean;
+  /** Starts the search with this term (an imported recipe's ingredient). */
+  initialSearchTerm?: string;
 }
 
 const SectionHeader = ({ children }: { children: ReactNode }) => (
@@ -174,6 +177,7 @@ const EnhancedFoodSearch = ({
   hideMealTab = false,
   allowRecipeImport = !hideMealTab,
   mealType = undefined,
+  initialSearchTerm = '',
 }: EnhancedFoodSearchProps) => {
   const { t } = useTranslation();
   const { user } = useAuth();
@@ -194,10 +198,11 @@ const EnhancedFoodSearch = ({
   const showLocalFoods = !onlineOnly;
   const showMeals = !hideMealTab && !onlineOnly;
 
-  const [searchTerm, setSearchTerm] = useState('');
+  const [searchTerm, setSearchTerm] = useState(initialSearchTerm);
   // Debounced term for the local-food query so it does not refetch on every
   // keystroke (meals and online have their own debounced effects).
-  const [debouncedSearchTerm, setDebouncedSearchTerm] = useState('');
+  const [debouncedSearchTerm, setDebouncedSearchTerm] =
+    useState(initialSearchTerm);
   useOnChange([searchTerm], () => {
     if (!searchTerm.trim()) setDebouncedSearchTerm('');
   });
@@ -488,16 +493,10 @@ const EnhancedFoodSearch = ({
     foodDataProviders.find((p) => p.id === selectedFoodDataProvider)
       ?.provider_name ?? '';
 
-  // Keep the existing explicit/default provider selection for a normal scan.
+  // Keep the explicit/default provider selection; when neither is set, send
+  // null so the server runs the same local -> fallback chain as mobile (#2078).
   const selectedBarcodeProvider =
-    barcodeProviderId ||
-    defaultBarcodeProviderId ||
-    foodDataProviders.find((provider) =>
-      ['openfoodfacts', 'usda', 'fatsecret', 'yazio'].includes(
-        provider.provider_type
-      )
-    )?.id ||
-    null;
+    barcodeProviderId || defaultBarcodeProviderId || null;
 
   const [hasOnlineSearchBeenPerformed, setHasOnlineSearchBeenPerformed] =
     useState(false);
@@ -904,8 +903,23 @@ const EnhancedFoodSearch = ({
     t,
   ]);
 
-  const searchBarcode = async (barcode: string) => {
+  const searchBarcode = async (rawBarcode: string) => {
     if (!user) return;
+    const parsedBarcode = parseBarcode(rawBarcode);
+    if (!parsedBarcode) {
+      toast({
+        title: t('common.error', 'Error'),
+        description: t(
+          'hooks.useFoodForm.barcodeFormat',
+          'Use 8 to 14 digits, or 4 to 48 letters and digits.'
+        ),
+        variant: 'destructive',
+      });
+      return;
+    }
+    // A GTIN keeps the digits as read; a store label code is uppercased.
+    const barcode =
+      parsedBarcode.kind === 'gtin' ? rawBarcode.trim() : parsedBarcode.value;
     const requestId = ++barcodeRequest.current;
     const accountId = user.id;
     const profileId = user.activeUserId;
@@ -973,10 +987,16 @@ const EnhancedFoodSearch = ({
       } else {
         toast({
           title: t('foodSearch.productNotFound', 'Product not found'),
-          description: t(
-            'foodSearch.noProductFoundForThis',
-            'No product found for this barcode. Check other sources or add a food manually.'
-          ),
+          description:
+            parsedBarcode.kind === 'other'
+              ? t(
+                  'foodSearch.codeNotLinked',
+                  "This code isn't linked to a food yet. Add a food with this code, or add it to one of your foods, and the next scan will find it."
+                )
+              : t(
+                  'foodSearch.noProductFoundForThis',
+                  'No product found for this barcode. Check other sources or add a food manually.'
+                ),
           variant: 'destructive',
         });
       }
@@ -1689,7 +1709,7 @@ const EnhancedFoodSearch = ({
           foodDataProviders.some(
             (provider) =>
               provider.id === editingRecipeProviderId &&
-              provider.provider_type === 'mealie' &&
+              isRecipeImportProviderType(provider.provider_type) &&
               provider.is_active &&
               'user_id' in provider &&
               provider.user_id === user?.id

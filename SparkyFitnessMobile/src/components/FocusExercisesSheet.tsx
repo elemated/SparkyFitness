@@ -5,6 +5,7 @@ import {
   Pressable,
   Text,
   View,
+  useWindowDimensions,
   type AccessibilityActionEvent,
 } from 'react-native';
 import {
@@ -30,6 +31,7 @@ import {
   buildExerciseReorderItems,
   type ExerciseReorderItem,
 } from '../utils/workoutSession';
+import { useSideInsets } from '../hooks/useVerticalBar';
 
 type Exercise = PresetSessionResponse['exercises'][number];
 
@@ -352,6 +354,8 @@ function FocusExercisesSheet({
 }: Props) {
   const { t } = useTranslation();
   const insets = useSafeAreaInsets();
+  const side = useSideInsets();
+  const { height: windowHeight } = useWindowDimensions();
   const [dangerText, textPrimary] = useCSSVariable([
     '--color-icon-danger',
     '--color-text-primary',
@@ -409,6 +413,7 @@ function FocusExercisesSheet({
 
   return (
     <Modal
+      supportedOrientations={['portrait', 'landscape']}
       visible={visible}
       transparent
       animationType="slide"
@@ -423,8 +428,16 @@ function FocusExercisesSheet({
           accessibilityLabel={t('common.close', { defaultValue: 'Close' })}
         />
         <View
-          className="max-h-[88%] rounded-t-[28px] bg-surface px-4 pt-2"
-          style={{ paddingBottom: Math.max(insets.bottom, 16) }}
+          className="rounded-t-[28px] bg-surface px-4 pt-2"
+          style={{
+            maxHeight: Math.min(
+              windowHeight * 0.88,
+              windowHeight - insets.top - insets.bottom - 24
+            ),
+            paddingBottom: Math.max(insets.bottom, 16),
+            marginLeft: side.left,
+            marginRight: side.right,
+          }}
         >
           <View className="mb-3 h-1 w-10 self-center rounded-full bg-border-strong" />
           <View className="mb-3 flex-row items-center justify-between">
@@ -439,7 +452,7 @@ function FocusExercisesSheet({
             <Pressable
               onPress={closeThen(onAddExercise)}
               accessibilityRole="button"
-              className="h-11 items-center justify-center rounded-full bg-accent-primary px-5 active:opacity-80"
+              className="h-11 items-center justify-center rounded-full bg-accent-fill px-5 active:opacity-80"
             >
               <Text className="text-[17px] font-bold text-white">
                 {t('activeWorkout.focus.exercises.add', {
@@ -501,7 +514,7 @@ function FocusExercisesSheet({
             <Pressable
               onPress={onClose}
               accessibilityRole="button"
-              className="h-14 flex-[1.6] items-center justify-center rounded-full bg-accent-primary active:opacity-80"
+              className="h-14 flex-[1.6] items-center justify-center rounded-full bg-accent-fill active:opacity-80"
             >
               <Text className="text-[18px] font-bold text-white">
                 {t('activeWorkout.focus.exercises.back', {

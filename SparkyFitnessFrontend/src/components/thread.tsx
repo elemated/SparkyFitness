@@ -518,6 +518,28 @@ const FoodResearchSource: FC<SourceMessagePartProps> = ({ url, title }) => {
 const ApprovalToolFallback: ToolCallMessagePartComponent = (props) =>
   props.approval ? <ApprovalCard {...props} /> : <ToolFallback {...props} />;
 
+// Declared here, not inline in the parts map: an inline one is a new component
+// on every render of the message, which remounts the card and drops what the
+// person chose on it.
+const FoodPhotoToolPart: ToolCallMessagePartComponent = (props) =>
+  props.approval ? (
+    <ApprovalCard {...props} />
+  ) : (
+    <FoodPhotoEstimateToolUI {...props} />
+  );
+
+// The tools that render their own card in the thread. A meal described in
+// words uses the same review card as a photo estimate (#1703).
+// eslint-disable-next-line react-refresh/only-export-components -- the component test imports this map
+export const assistantToolComponents: Record<
+  string,
+  ToolCallMessagePartComponent
+> = {
+  [ASK_USER_TOOL_NAME]: AskUserToolUI,
+  sparky_analyze_food_image: FoodPhotoToolPart,
+  sparky_estimate_meal_description: FoodPhotoToolPart,
+};
+
 const AssistantMessage: FC<{ onClearChat?: () => void }> = ({
   onClearChat,
 }) => {
@@ -542,15 +564,7 @@ const AssistantMessage: FC<{ onClearChat?: () => void }> = ({
               Reasoning: Reasoning,
               Source: FoodResearchSource,
               tools: {
-                by_name: {
-                  [ASK_USER_TOOL_NAME]: AskUserToolUI,
-                  sparky_analyze_food_image: (props) =>
-                    props.approval ? (
-                      <ApprovalCard {...props} />
-                    ) : (
-                      <FoodPhotoEstimateToolUI {...props} />
-                    ),
-                },
+                by_name: assistantToolComponents,
                 Fallback: ApprovalToolFallback,
               },
             }}

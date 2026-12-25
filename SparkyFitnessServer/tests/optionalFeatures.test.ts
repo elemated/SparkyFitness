@@ -30,22 +30,40 @@ function keys(count: number, value: boolean | null = true) {
 }
 
 describe('optional features registry', () => {
-  it('lists cycle, stored in cycle_settings, then medications, lab results, blood pressure, oral care, mindfulness and AI coaches, chosen per app', () => {
+  it('lists cycle, stored in cycle_settings, then medications, lab results, immunizations, blood pressure, oral care, routines, symptoms, fasting, mindfulness, AI coaches, the Recipes tab and Nutri-Score, chosen per app', () => {
     expect(FEATURE_KEYS).toEqual([
       'cycle',
       'medications',
       'labResults',
+      'immunizations',
       'bloodPressure',
       'oralCare',
+      'routines',
+      'symptoms',
+      'fasting',
       'mindfulness',
       'aiCoaches',
+      'recipesTab',
+      'seasonal',
+      'nutriScore',
     ]);
+    expect(featureStorage('nutriScore')).toBe('choices');
+    expect(
+      isFeatureEnabled('nutriScore', 'web', {
+        choices: null,
+        cycleEnabled: null,
+      })
+    ).toBe(false);
     expect(featureStorage('cycle')).toBe('cycleSettings');
     expect(featureStorage('medications')).toBe('choices');
     expect(featureStorage('labResults')).toBe('choices');
+    expect(featureStorage('recipesTab')).toBe('choices');
     expect(featureStorage('bloodPressure')).toBe('choices');
     expect(featureStorage('oralCare')).toBe('choices');
+    expect(featureStorage('symptoms')).toBe('choices');
+    expect(featureStorage('fasting')).toBe('choices');
     expect(featureStorage('mindfulness')).toBe('choices');
+    expect(featureStorage('routines')).toBe('choices');
   });
 
   it('keeps choices for the website and the mobile app', () => {
@@ -58,7 +76,10 @@ describe('optional features registry', () => {
     expect(isFeatureKey('medications')).toBe(true);
     expect(isFeatureKey('bloodPressure')).toBe(true);
     expect(isFeatureKey('oralCare')).toBe(true);
+    expect(isFeatureKey('symptoms')).toBe(true);
+    expect(isFeatureKey('fasting')).toBe(true);
     expect(isFeatureKey('mindfulness')).toBe(true);
+    expect(isFeatureKey('routines')).toBe(true);
     expect(isFeatureKey('notAFeature')).toBe(false);
     // Inherited object members are not features.
     expect(isFeatureKey('toString')).toBe(false);
@@ -236,6 +257,56 @@ describe('oral care on and off', () => {
   });
 });
 
+describe('fasting on and off', () => {
+  it('sits in the Nutrition group, on by default, stored in feature_choices', () => {
+    expect(OPTIONAL_FEATURES.fasting).toMatchObject({
+      group: 'nutrition',
+      defaultEnabled: true,
+      storage: 'choices',
+    });
+    expect(isFeatureOffered('fasting', 'web')).toBe(true);
+    expect(isFeatureOffered('fasting', 'mobile')).toBe(true);
+  });
+
+  it.each(FEATURE_PLATFORMS)('is on by default (%s)', (platform) => {
+    for (const choices of [undefined, null, {}, { web: {}, mobile: {} }]) {
+      expect(
+        isFeatureEnabled('fasting', platform, {
+          choices,
+          cycleEnabled: undefined,
+        })
+      ).toBe(true);
+      expect(
+        isFeatureExplicitlyOff('fasting', platform, {
+          choices,
+          cycleEnabled: undefined,
+        })
+      ).toBe(false);
+    }
+  });
+
+  it('is turned off in one app only', () => {
+    const sources = {
+      choices: { web: { fasting: false } },
+      cycleEnabled: undefined,
+    };
+    expect(isFeatureEnabled('fasting', 'web', sources)).toBe(false);
+    expect(isFeatureExplicitlyOff('fasting', 'web', sources)).toBe(true);
+    expect(isFeatureEnabled('fasting', 'mobile', sources)).toBe(true);
+    expect(isFeatureEnabledAnywhere('fasting', sources)).toBe(true);
+    expect(
+      isFeatureEnabledAnywhere('fasting', {
+        choices: { web: { fasting: false }, mobile: { fasting: false } },
+        cycleEnabled: undefined,
+      })
+    ).toBe(false);
+  });
+
+  it('owns no custom measurement categories', () => {
+    expect(FEATURE_CUSTOM_CATEGORIES.fasting).toBeUndefined();
+  });
+});
+
 describe('mindfulness on and off', () => {
   it('sits in the Wellbeing group, stored in feature_choices', () => {
     expect(OPTIONAL_FEATURES.mindfulness).toMatchObject({
@@ -275,6 +346,63 @@ describe('mindfulness on and off', () => {
 
   it('owns no custom measurement categories', () => {
     expect(FEATURE_CUSTOM_CATEGORIES.mindfulness).toBeUndefined();
+  });
+});
+
+describe('symptoms on and off', () => {
+  it('sits in the Health group, on by default, stored in feature_choices, on both platforms', () => {
+    expect(OPTIONAL_FEATURES.symptoms).toMatchObject({
+      group: 'health',
+      defaultEnabled: true,
+      storage: 'choices',
+    });
+    expect(isFeatureOffered('symptoms', 'web')).toBe(true);
+    expect(isFeatureOffered('symptoms', 'mobile')).toBe(true);
+  });
+
+  it.each(FEATURE_PLATFORMS)('is on by default (%s)', (platform) => {
+    for (const choices of [undefined, null, {}, { web: {}, mobile: {} }]) {
+      expect(
+        isFeatureEnabled('symptoms', platform, {
+          choices,
+          cycleEnabled: undefined,
+        })
+      ).toBe(true);
+      expect(
+        isFeatureExplicitlyOff('symptoms', platform, {
+          choices,
+          cycleEnabled: undefined,
+        })
+      ).toBe(false);
+    }
+  });
+
+  it('is turned off in one app only', () => {
+    const sources = {
+      choices: { mobile: { symptoms: false } },
+      cycleEnabled: undefined,
+    };
+    expect(isFeatureEnabled('symptoms', 'mobile', sources)).toBe(false);
+    expect(isFeatureExplicitlyOff('symptoms', 'mobile', sources)).toBe(true);
+    expect(isFeatureEnabled('symptoms', 'web', sources)).toBe(true);
+    expect(isFeatureExplicitlyOff('symptoms', 'web', sources)).toBe(false);
+    expect(isFeatureEnabledAnywhere('symptoms', sources)).toBe(true);
+    expect(
+      isFeatureEnabledAnywhere('symptoms', {
+        choices: { web: { symptoms: false }, mobile: { symptoms: false } },
+        cycleEnabled: undefined,
+      })
+    ).toBe(false);
+  });
+
+  it('owns no custom measurement categories', () => {
+    expect(FEATURE_CUSTOM_CATEGORIES.symptoms).toBeUndefined();
+    expect(
+      hiddenFeatureCustomCategories('mobile', {
+        choices: { mobile: { symptoms: false } },
+        cycleEnabled: undefined,
+      }).size
+    ).toBe(0);
   });
 });
 

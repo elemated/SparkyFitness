@@ -5,7 +5,9 @@ import type {
   LastCookedFoodEntry,
   LastCookedFoodEntryResponse,
 } from '@workspace/shared';
-import { apiCall } from '../api';
+import { batchFoodDiaryImportRows } from '@workspace/shared';
+import { type MealCopyRequest, supportsMealCopies } from '@workspace/shared';
+import { apiCall, HttpApiError } from '../api';
 import { buildImageFormData } from '../imageRequest';
 import type { MealFood } from '@/types/meal';
 import type { FoodEntryMeal } from '@/types/meal';
@@ -108,13 +110,56 @@ export const createFoodEntryCopy = async (
 export const importFoodDiaryEntriesFromCsv = async (
   entries: FoodDiaryImportRow[],
   scope: FoodDiaryImportScope,
-  overrideNutrition: boolean
+  overrideNutrition: boolean,
+  nutritionBasis: 'per_portion' | 'per_serving' = 'per_portion'
 ): Promise<FoodDiaryImportResult> => {
-  const response = await apiCall('/food-entries/import-from-csv', {
-    method: 'POST',
-    body: { entries, scope, overrideNutrition },
-  });
-  return response as FoodDiaryImportResult;
+  // The server takes a limited number of rows per request, so a large file
+  // goes in several requests. A meal's rows always stay in one request, and
+  // each row's place in the whole file goes with it, so rows are saved under
+  // the same identity as in one request (a re-import updates, not repeats).
+  const batches = batchFoodDiaryImportRows(entries);
+  const combined: FoodDiaryImportResult = {
+    message: '',
+    processed: [],
+    errors: [],
+    skipped: [],
+  };
+  let lastMessage = '';
+  for (let b = 0; b < batches.length; b++) {
+    const positions = batches[b]!;
+    try {
+      const response = (await apiCall('/food-entries/import-from-csv', {
+        method: 'POST',
+        body: {
+          entries: positions.map((position) => entries[position]),
+          row_indexes: positions,
+          scope,
+          overrideNutrition,
+          nutritionBasis,
+        },
+      })) as FoodDiaryImportResult;
+      lastMessage = response.message;
+      combined.processed.push(...response.processed);
+      combined.errors.push(...response.errors);
+      combined.skipped.push(...response.skipped);
+    } catch (error) {
+      // Rows of earlier requests are saved; report them, and mark this
+      // request's rows and the ones never sent as failed.
+      if (b === 0) throw error;
+      const reason = error instanceof Error ? error.message : String(error);
+      for (const rest of batches.slice(b)) {
+        for (const position of rest) {
+          combined.errors.push({ error: reason, entry: entries[position] });
+        }
+      }
+      break;
+    }
+  }
+  combined.message =
+    combined.errors.length === 0
+      ? lastMessage
+      : `${combined.processed.length} entries imported, ${combined.errors.length} failed.`;
+  return combined;
 };
 
 export const removeFoodEntry = async (id: string): Promise<void> => {
@@ -165,26 +210,56 @@ export const loadDiaryGoals = async (
   return response;
 };
 
+export const canCopyMealsAtomically = () =>
+  supportsMealCopies(
+    () =>
+      apiCall('/v2/meal-copies/capabilities', {
+        cache: 'no-store',
+        suppressErrorToast: true,
+      }),
+    (error) =>
+      error instanceof HttpApiError && error.status === 404
+        ? error.message
+        : undefined
+  );
+
+export const submitMealCopy = (body: MealCopyRequest) =>
+  apiCall<unknown>('/v2/meal-copies', {
+    method: 'POST',
+    body,
+    suppressErrorToast: true,
+  });
+
 export const copyFoodEntries = async (
   sourceDate: string,
   sourceMealType: string,
   targetDate: string,
-  targetMealType: string
+  targetMealType: string,
+  useCurrentTime?: boolean
 ): Promise<unknown> => {
   const response = await apiCall('/food-entries/copy', {
     method: 'POST',
-    body: { sourceDate, sourceMealType, targetDate, targetMealType },
+    suppressErrorToast: true,
+    body: {
+      sourceDate,
+      sourceMealType,
+      targetDate,
+      targetMealType,
+      useCurrentTime,
+    },
   });
   return response;
 };
 
 export const copyFoodEntriesFromYesterday = async (
   mealType: string,
-  targetDate: string
+  targetDate: string,
+  useCurrentTime?: boolean
 ): Promise<unknown> => {
   const response = await apiCall('/food-entries/copy-yesterday', {
     method: 'POST',
-    body: { mealType, targetDate },
+    suppressErrorToast: true,
+    body: { mealType, targetDate, useCurrentTime },
   });
   return response;
 };
@@ -195,6 +270,7 @@ export const copyAllFoodEntries = async (
 ): Promise<unknown> => {
   const response = await apiCall('/food-entries/copy-all', {
     method: 'POST',
+    suppressErrorToast: true,
     body: { sourceDate, targetDate },
   });
   return response;
@@ -205,6 +281,7 @@ export const copyAllFoodEntriesFromYesterday = async (
 ): Promise<unknown> => {
   const response = await apiCall('/food-entries/copy-all-yesterday', {
     method: 'POST',
+    suppressErrorToast: true,
     body: { targetDate },
   });
   return response;
@@ -235,7 +312,7 @@ export interface FoodEntryMealUpdateData {
   quantity?: number;
   unit?: string;
   entry_total_servings?: number | null;
-  foods: MealFood[]; // Foods must be provided for update
+  foods?: MealFood[]; // Optional for time-only updates
 }
 
 export const createFoodEntryMeal = async (

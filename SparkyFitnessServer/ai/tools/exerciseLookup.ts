@@ -1,4 +1,5 @@
 import exerciseService from '../../services/exerciseService.js';
+import { pickByName } from './foodNameResolution.js';
 
 // Every visible exercise whose name matches case-insensitively (MCP's
 // `name ILIKE $1` without wildcards). The server search returns substring
@@ -17,8 +18,8 @@ export async function findExercisesByExactName(userId: string, name: string) {
   );
 }
 
-// The first exact match, for actions that accept any visible exercise.
+// One exact match, for actions that accept any visible exercise.
 export async function findExerciseByExactName(userId: string, name: string) {
-  const [first] = await findExercisesByExactName(userId, name);
-  return first;
+  const rows = await findExercisesByExactName(userId, name);
+  return pickByName(rows, name, userId);
 }

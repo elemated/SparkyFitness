@@ -1,4 +1,5 @@
 import React, { useRef } from 'react';
+import { useVariationSuggestions } from '../hooks/useVariationSuggestions';
 import { useTranslation } from 'react-i18next';
 import { View, ScrollView, Platform } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -8,14 +9,21 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import RestPeriodSheet, {
   type RestPeriodSheetRef,
 } from '../components/RestPeriodSheet';
-import { PickerTrigger } from '../components/BottomSheetPicker';
+import BottomSheetPicker, {
+  PickerTrigger,
+} from '../components/BottomSheetPicker';
 import { formatRestLabel } from '../components/RestPeriodChip';
 import SettingsRow from '../components/SettingsRow';
 import GuidedWorkoutSettingsSection from '../components/GuidedWorkoutSettingsSection';
 import { useActiveWorkoutBarPadding } from '../components/ActiveWorkoutBar';
 import SegmentedControl from '../components/SegmentedControl';
 import Switch from '../components/ui/Switch';
-import { useAppPreferencesStore } from '../stores/appPreferencesStore';
+import LiveHeartRateModule from '../../modules/live-heart-rate';
+import {
+  useAppPreferencesStore,
+  type ExerciseSearchLanguage,
+} from '../stores/appPreferencesStore';
+import { SHIPPED_LOCALES } from '../localization/localeRegistry';
 import { useNativeIOSHeadersActive } from '../services/nativeTabBarPreference';
 import { useScreenHeader } from '../hooks/useScreenHeader';
 import {
@@ -44,6 +52,7 @@ const WorkoutSettingsScreen: React.FC<WorkoutSettingsScreenProps> = ({
     queryFn: fetchWorkoutCoachingSettings,
   });
 
+  const variationSuggestions = useVariationSuggestions();
   const { mutate: updateCoachingSettings, isPending: isUpdatingCoaching } =
     useMutation({
       mutationFn: saveWorkoutCoachingSettings,
@@ -57,6 +66,11 @@ const WorkoutSettingsScreen: React.FC<WorkoutSettingsScreenProps> = ({
 
   const defaultRestSec = useAppPreferencesStore((s) => s.defaultRestSec);
   const setDefaultRestSec = useAppPreferencesStore((s) => s.setDefaultRestSec);
+  const liveEvents = useAppPreferencesStore((s) => s.liveWorkoutEvents);
+  const setLiveEvents = useAppPreferencesStore((s) => s.setLiveWorkoutEvents);
+  const liveEventsTitle = t('workoutSettings.liveEvents', {
+    defaultValue: 'Live workout webhooks',
+  });
   const restTimerSoundEnabled = useAppPreferencesStore(
     (s) => s.restTimerSoundEnabled
   );
@@ -71,6 +85,12 @@ const WorkoutSettingsScreen: React.FC<WorkoutSettingsScreenProps> = ({
   );
   const setDuckMusicDuringCues = useAppPreferencesStore(
     (s) => s.setDuckMusicDuringCues
+  );
+  const phoneHeartRateEnabled = useAppPreferencesStore(
+    (s) => s.phoneHeartRateEnabled
+  );
+  const setPhoneHeartRateEnabled = useAppPreferencesStore(
+    (s) => s.setPhoneHeartRateEnabled
   );
   const setRestTimerSoundEnabled = useAppPreferencesStore(
     (s) => s.setRestTimerSoundEnabled
@@ -95,6 +115,25 @@ const WorkoutSettingsScreen: React.FC<WorkoutSettingsScreenProps> = ({
   );
   const focusMedia = useAppPreferencesStore((s) => s.focusMediaDefault);
   const setFocusMedia = useAppPreferencesStore((s) => s.setFocusMediaDefault);
+  const exerciseSearchLanguage = useAppPreferencesStore(
+    (s) => s.exerciseSearchLanguage
+  );
+  const setExerciseSearchLanguage = useAppPreferencesStore(
+    (s) => s.setExerciseSearchLanguage
+  );
+  const exerciseSearchLanguageOptions = [
+    {
+      label: t('workoutSettings.exerciseSearchLanguageApp', {
+        defaultValue: 'Same as app',
+      }),
+      value: 'app' as ExerciseSearchLanguage,
+    },
+    ...Object.entries(SHIPPED_LOCALES).map(([value, metadata]) => ({
+      // i18n-audit-ignore-next-line dynamic-i18n-key -- registry metadata is a bounded static translation-key map
+      label: t(metadata.displayNameKey, metadata.defaultDisplayName),
+      value: value as ExerciseSearchLanguage,
+    })),
+  ];
   const restSheetRef = useRef<RestPeriodSheetRef>(null);
   const header = useScreenHeader({
     title: t('workoutSettings.title', { defaultValue: 'Workout Settings' }),
@@ -194,6 +233,22 @@ const WorkoutSettingsScreen: React.FC<WorkoutSettingsScreenProps> = ({
         ) : null}
 
         <SettingsRow
+          title={liveEventsTitle}
+          subtitle={t('workoutSettings.liveEventsHint', {
+            defaultValue:
+              'Send workout, set and rest timer events to your server for subscribed webhooks. Requires a connection.',
+          })}
+          subtitleNumberOfLines={0}
+          rightAccessory={
+            <Switch
+              value={liveEvents}
+              onValueChange={setLiveEvents}
+              accessibilityLabel={liveEventsTitle}
+            />
+          }
+        />
+
+        <SettingsRow
           title={t('workoutSettings.duckMusic', {
             defaultValue: 'Lower music during cues',
           })}
@@ -212,6 +267,29 @@ const WorkoutSettingsScreen: React.FC<WorkoutSettingsScreenProps> = ({
             />
           }
         />
+
+        {LiveHeartRateModule?.isAvailable() ? (
+          <SettingsRow
+            title={t('workoutSettings.headphoneHeartRate', {
+              defaultValue: 'Headphone heart rate',
+            })}
+            subtitle={t('workoutSettings.headphoneHeartRateSubtitle', {
+              defaultValue:
+                'Show heart rate from AirPods Pro 3 during a strength workout. Opens a workout session on your iPhone; with an Apple Watch paired it only starts if the watch sends nothing.',
+            })}
+            subtitleNumberOfLines={0}
+            rightAccessory={
+              <Switch
+                value={phoneHeartRateEnabled}
+                onValueChange={setPhoneHeartRateEnabled}
+                accessibilityLabel={t(
+                  'workoutSettings.headphoneHeartRateAccessibility',
+                  { defaultValue: 'Headphone heart rate' }
+                )}
+              />
+            }
+          />
+        ) : null}
 
         <SettingsRow
           title={t('workoutSettings.keepAwake', {
@@ -312,6 +390,28 @@ const WorkoutSettingsScreen: React.FC<WorkoutSettingsScreenProps> = ({
         />
 
         <SettingsRow
+          title={t('workoutSettings.exerciseSearchLanguage', {
+            defaultValue: 'Exercise search language',
+          })}
+          subtitle={t('workoutSettings.exerciseSearchLanguageSubtitle', {
+            defaultValue:
+              'Search online exercise databases that support languages, and name the exercises you add from them, in this language. Free Exercise DB keeps its catalog names.',
+          })}
+          subtitleNumberOfLines={0}
+          rightAccessory={
+            <BottomSheetPicker
+              value={exerciseSearchLanguage}
+              options={exerciseSearchLanguageOptions}
+              onSelect={setExerciseSearchLanguage}
+              title={t('workoutSettings.exerciseSearchLanguage', {
+                defaultValue: 'Exercise search language',
+              })}
+              containerStyle={{ flex: 1, maxWidth: 200 }}
+            />
+          }
+        />
+
+        <SettingsRow
           title={t('workoutSettings.warmupCalculator', {
             defaultValue: 'Warm-up calculator',
           })}
@@ -356,6 +456,31 @@ const WorkoutSettingsScreen: React.FC<WorkoutSettingsScreenProps> = ({
                 {
                   defaultValue: 'Adaptive suggestions',
                 }
+              )}
+            />
+          }
+        />
+
+        <SettingsRow
+          title={t('workoutSettings.variationSuggestions', {
+            defaultValue: 'Variation suggestions',
+          })}
+          subtitle={t('workoutSettings.variationSuggestionsSubtitle', {
+            defaultValue:
+              'Suggests swapping an exercise you have done in most recent workouts.',
+          })}
+          subtitleNumberOfLines={0}
+          rightAccessory={
+            <Switch
+              value={variationSuggestions.enabled}
+              disabled={
+                variationSuggestions.isLoading ||
+                variationSuggestions.isUpdating
+              }
+              onValueChange={variationSuggestions.setEnabled}
+              accessibilityLabel={t(
+                'workoutSettings.variationSuggestionsAccessibility',
+                { defaultValue: 'Variation suggestions' }
               )}
             />
           }

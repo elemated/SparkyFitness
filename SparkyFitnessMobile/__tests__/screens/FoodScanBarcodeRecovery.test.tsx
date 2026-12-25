@@ -10,6 +10,9 @@ import {
   type BarcodeLookupResult,
 } from '../../src/services/api/externalFoodSearchApi';
 
+jest.mock('../../src/hooks/usePreferences', () => ({
+  usePreferences: () => ({ preferences: undefined }),
+}));
 jest.mock('@react-navigation/native', () => ({
   ...jest.requireActual('@react-navigation/native'),
   useIsFocused: jest.fn(() => true),
@@ -64,6 +67,7 @@ const navigation = {
       blurListeners.delete(listener);
     };
   }),
+  setOptions: jest.fn(),
 };
 const blur = () => act(() => blurListeners.forEach((listener) => listener()));
 const makeScreen = (params?: Props['route']['params']) => (
@@ -282,7 +286,7 @@ describe('FoodScan barcode recovery', () => {
       const screen = render(makeScreen());
       fireEvent.press(screen.getByText('Type Barcode Instead'));
       fireEvent.changeText(
-        screen.getByPlaceholderText('Barcode number'),
+        screen.getByPlaceholderText('Barcode or label code'),
         '012345678905'
       );
       act(() => {

@@ -1,4 +1,4 @@
-import { Pressable, Text, View } from 'react-native';
+import { Pressable, Text, View, useWindowDimensions } from 'react-native';
 import { useTranslation } from 'react-i18next';
 import { useCSSVariable } from 'uniwind';
 import type { GuidedSetTarget } from '@workspace/shared';
@@ -43,6 +43,7 @@ export default function ActiveWorkoutGuidedCard({
   onCompleteSet,
 }: Props) {
   const { t } = useTranslation();
+  const { height: windowHeight } = useWindowDimensions();
   const [textMuted, textPrimary, restColor, holdColor, holdText] =
     useCSSVariable([
       '--color-text-muted',
@@ -184,7 +185,7 @@ export default function ActiveWorkoutGuidedCard({
           }
           hitSlop={8}
           className={`w-9 h-9 rounded-full items-center justify-center active:opacity-70 ${
-            paused ? 'bg-accent-primary' : 'bg-raised'
+            paused ? 'bg-accent-fill' : 'bg-raised'
           }`}
         >
           <Icon
@@ -198,7 +199,13 @@ export default function ActiveWorkoutGuidedCard({
       {imageSource != null ? (
         <View
           className="w-full rounded-xl overflow-hidden bg-raised"
-          style={{ aspectRatio: IMAGE_ASPECT_RATIO }}
+          // Never more than half of a short (landscape) window, so the set and
+          // its timer stay near.
+          style={{
+            aspectRatio: IMAGE_ASPECT_RATIO,
+            maxWidth: windowHeight * 0.5 * IMAGE_ASPECT_RATIO,
+            alignSelf: 'center',
+          }}
         >
           <SafeImage
             source={imageSource}
@@ -323,7 +330,7 @@ export default function ActiveWorkoutGuidedCard({
             accessibilityLabel={t('guidedWorkout.card.doneNext', {
               defaultValue: 'DONE — NEXT',
             })}
-            className="mt-2 bg-accent-primary rounded-2xl py-4 items-center active:opacity-80"
+            className="mt-2 bg-accent-fill rounded-2xl py-4 items-center active:opacity-80"
           >
             <Text className="text-xl font-black text-white tracking-wider">
               {t('guidedWorkout.card.doneNext', {

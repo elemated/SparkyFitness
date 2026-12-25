@@ -1,16 +1,19 @@
+import {
+  supportsMealCopies,
+  type MealCopyRequest,
+  type LastCookedFoodEntry,
+  type MoveDiaryEntriesBody,
+  type LastCookedFoodEntryResponse,
+  type CopyReviewedFoodEntriesFromUserPayload,
+  type CopySelectedFoodEntriesFromUserPayload,
+  type CopyReviewedFoodEntriesToUserPayload,
+  type CopySelectedFoodEntriesToUserPayload,
+} from '@workspace/shared';
+import { getDeviceTimezone } from '../../utils/dateUtils';
 import { apiFetch } from './apiClient';
 import { ApiError } from './errors';
 import type { FoodEntry } from '../../types/foodEntries';
 import type { ServerConfig } from '../storage';
-import type {
-  LastCookedFoodEntry,
-  MoveDiaryEntriesBody,
-  LastCookedFoodEntryResponse,
-  CopyReviewedFoodEntriesFromUserPayload,
-  CopySelectedFoodEntriesFromUserPayload,
-  CopyReviewedFoodEntriesToUserPayload,
-  CopySelectedFoodEntriesToUserPayload,
-} from '@workspace/shared';
 
 export interface CreateFoodEntryPayload {
   meal_type_id: string;
@@ -47,6 +50,7 @@ export interface CreateFoodEntryPayload {
   caffeine_mg?: number;
   water_ml?: number;
   alcohol_g?: number;
+  added_sugars?: number | null;
   cholesterol?: number;
   vitamin_a?: number;
   vitamin_c?: number;
@@ -130,6 +134,7 @@ export interface UpdateFoodEntryPayload {
   caffeine_mg?: number;
   water_ml?: number;
   alcohol_g?: number;
+  added_sugars?: number | null;
   cholesterol?: number;
   vitamin_a?: number;
   vitamin_c?: number;
@@ -153,6 +158,34 @@ export const fetchLastCookedFoodEntry = async (
       operation: 'fetch last cooked food entry',
     });
     return response?.entry ?? null;
+  } catch (error) {
+    if (error instanceof ApiError && error.statusCode === 404) return null;
+    throw error;
+  }
+};
+
+/** The amount and unit last logged for a food on its own (#3929). */
+export interface LastLoggedPortion {
+  quantity: number;
+  unit: string;
+  variant_id: string | null;
+}
+
+/**
+ * What the person last logged for a food, for the "last used" starting
+ * quantity. Null when the food was never logged on its own, and on a server
+ * that predates the endpoint.
+ */
+export const fetchLastLoggedPortion = async (
+  foodId: string
+): Promise<LastLoggedPortion | null> => {
+  try {
+    const response = await apiFetch<LastLoggedPortion | null>({
+      endpoint: `/api/food-entries/last-portion/${encodeURIComponent(foodId)}`,
+      serviceName: 'Food Entries API',
+      operation: 'fetch last logged portion',
+    });
+    return response ?? null;
   } catch (error) {
     if (error instanceof ApiError && error.statusCode === 404) return null;
     throw error;
@@ -207,7 +240,43 @@ export async function moveDiaryEntries(
   });
 }
 
+export const canCopyMealsAtomically = (serverConfig: ServerConfig) =>
+  supportsMealCopies(
+    () =>
+      apiFetch<unknown>({
+        endpoint: '/api/v2/meal-copies/capabilities',
+        serviceName: 'Food Entries API',
+        operation: 'check meal copy support',
+        logResponseBody: false,
+        serverConfig,
+      }),
+    (error) =>
+      error instanceof ApiError && error.statusCode === 404
+        ? error.body
+        : undefined
+  );
+export const submitMealCopy = (
+  body: MealCopyRequest,
+  serverConfig: ServerConfig
+) =>
+  apiFetch<unknown>({
+    endpoint: '/api/v2/meal-copies',
+    serviceName: 'Food Entries API',
+    operation: 'copy meals',
+    method: 'POST',
+    body,
+    logResponseBody: false,
+    serverConfig,
+  });
+
+function withCopyTimezone<T extends { useCurrentTime?: boolean }>(payload: T) {
+  return payload.useCurrentTime
+    ? { ...payload, copyTimezone: getDeviceTimezone() }
+    : payload;
+}
+
 export interface CopyFoodEntriesPayload {
+  useCurrentTime?: boolean;
   sourceDate: string;
   sourceMealType: string;
   targetDate: string;
@@ -216,22 +285,26 @@ export interface CopyFoodEntriesPayload {
 
 /**
  * Copies the food entries from one date/meal type into another date/meal type.
- * Meal types are matched by name (case-insensitive) server-side. The source
+ * Legacy endpoints accept meal type IDs as well as names. The source
  * entries are left untouched.
  */
 export const copyFoodEntries = async (
-  payload: CopyFoodEntriesPayload
+  payload: CopyFoodEntriesPayload,
+  /** Pins the account a multi-day copy started for (#2920). */
+  serverConfig?: ServerConfig
 ): Promise<void> => {
   await apiFetch<unknown>({
     endpoint: '/api/food-entries/copy',
     serviceName: 'Food Entries API',
     operation: 'copy food entries',
     method: 'POST',
-    body: payload,
+    body: withCopyTimezone(payload),
+    serverConfig,
   });
 };
 
 export interface CopyFoodEntriesFromYesterdayPayload {
+  useCurrentTime?: boolean;
   mealType: string;
   targetDate: string;
 }
@@ -253,7 +326,7 @@ export const copyFoodEntriesFromYesterday = async (
     serviceName: 'Food Entries API',
     operation: 'copy food entries from yesterday',
     method: 'POST',
-    body: payload,
+    body: withCopyTimezone(payload),
     serverConfig,
   });
 };

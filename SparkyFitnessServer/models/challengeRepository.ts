@@ -1,6 +1,10 @@
 import type { PoolClient } from 'pg';
 import { getClient, getSystemClient } from '../db/poolManager.js';
-import type { CalorieLinkResolution } from '@workspace/shared';
+import {
+  plannedEntryEditedSql,
+  plannedSessionJsonSql,
+} from '../utils/plannedEntrySql.js';
+import type { CalorieLinkResolution, CalorieLinkRole } from '@workspace/shared';
 
 /**
  * Challenges storage. Two kinds of access, on purpose:
@@ -132,6 +136,8 @@ export interface MemberEntryRow {
   calorie_link_id: string | null;
   /** How that link was resolved, which decides the side it counts. */
   calorie_link_resolution: CalorieLinkResolution | null;
+  /** The side of a link between two synced workouts (null otherwise). */
+  calorie_link_role?: CalorieLinkRole | null;
   /** The sources of the link's other sides, on any date (null: not linked). */
   calorie_link_sources: (string | null)[] | null;
   elevation_gain_meters: number | null;
@@ -665,7 +671,7 @@ async function removeMember(
       [challengeId, heir]
     );
     await client.query(
-      'UPDATE challenges SET owner_user_id = $2, updated_at = now() WHERE id = $1',
+      'UPDATE challenges SET owner_user_id = $2, invite_code_hash = NULL, invite_expires_at = NULL, updated_at = now() WHERE id = $1',
       [challengeId, heir]
     );
     return 'host_passed';
@@ -699,7 +705,7 @@ async function rehostOrphans(): Promise<number> {
         [id, heir]
       );
       await client.query(
-        'UPDATE challenges SET owner_user_id = $2, updated_at = now() WHERE id = $1',
+        'UPDATE challenges SET owner_user_id = $2, invite_code_hash = NULL, invite_expires_at = NULL, updated_at = now() WHERE id = $1',
         [id, heir]
       );
       fixed += 1;
@@ -764,11 +770,13 @@ export interface QueuedMemberDays {
  * them to come back when the lease runs out. SKIP LOCKED lets a second
  * instance take other rows at the same time. A day queued again while it is
  * being scored gets a new queued_at, so the ack leaves it for a later run.
+ * `challengeIds` limits the take to those challenges (a targeted seed run).
  */
 async function takeQueuedDays(
   limit: number,
   quietSeconds: number,
-  leaseSeconds: number
+  leaseSeconds: number,
+  challengeIds?: readonly string[]
 ): Promise<QueuedMemberDays[]> {
   return withSystem(async (client) => {
     const { rows } = await client.query(
@@ -776,6 +784,7 @@ async function takeQueuedDays(
          SELECT challenge_id, user_id, day
            FROM challenge_score_queue
           WHERE queued_at <= now() - make_interval(secs => $2)
+            AND ($4::uuid[] IS NULL OR challenge_id = ANY($4::uuid[]))
           ORDER BY queued_at
           LIMIT $1
           FOR UPDATE SKIP LOCKED
@@ -786,7 +795,7 @@ async function takeQueuedDays(
         WHERE q.challenge_id = t.challenge_id AND q.user_id = t.user_id AND q.day = t.day
        RETURNING q.challenge_id, q.user_id, TO_CHAR(q.day, 'YYYY-MM-DD') AS day,
                  q.queued_at::text AS claim`,
-      [limit, quietSeconds, leaseSeconds]
+      [limit, quietSeconds, leaseSeconds, challengeIds ?? null]
     );
     const grouped = new Map<string, QueuedMemberDays>();
     for (const row of rows as {
@@ -889,7 +898,8 @@ async function saveMemberDays(
   scores: DailyScoreInput[],
   cards: ChallengeActivityCardInput[],
   lock: PoolClient | undefined,
-  periods: readonly { start: string; end: string }[]
+  periods: readonly { start: string; end: string }[],
+  challengeCreatedAt?: Date
 ): Promise<void> {
   // On the connection that holds the member's scoring lock: if it was lost
   // (and the lock with it) the save fails instead of landing after a newer
@@ -899,12 +909,20 @@ async function saveMemberDays(
   await run(async (client) => {
     // KEY SHARE waits for the FOR UPDATE that the freeze (and join, leave,
     // rules and invite changes) take: a freeze that committed first is seen
-    // here, one that comes after waits and reads what this saves.
+    // here, one that comes after waits and reads what this saves. The
+    // created_at fence skips a challenge replaced since this run read it
+    // (daily seed reset). It is read as a JS Date (millisecond precision), so
+    // match the stored timestamp within a 1 ms window on either side.
     const challenge = await client.query(
       `SELECT ARRAY(SELECT TO_CHAR(p, 'YYYY-MM-DD')
                       FROM unnest(frozen_period_starts) AS p) AS frozen
-         FROM challenges WHERE id = $1 FOR KEY SHARE`,
-      [challengeId]
+         FROM challenges
+        WHERE id = $1
+          AND ($2::timestamptz IS NULL
+               OR created_at BETWEEN $2::timestamptz - interval '1 millisecond'
+                                 AND $2::timestamptz + interval '1 millisecond')
+        FOR KEY SHARE`,
+      [challengeId, challengeCreatedAt ?? null]
     );
     if (!challenge.rowCount) return;
     const member = await client.query(
@@ -1032,7 +1050,8 @@ async function insertResults(
   challengeId: string,
   periodStart: string,
   periodEnd: string,
-  build: (scores: ChallengeDailyScoreRow[]) => ResultInput[]
+  build: (scores: ChallengeDailyScoreRow[]) => ResultInput[],
+  challengeCreatedAt?: Date
 ): Promise<boolean> {
   return inTransaction(async (client) => {
     await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [
@@ -1040,10 +1059,18 @@ async function insertResults(
     ]);
     // Under the lock leaving and joining take: if the members are not the
     // ones the standings were worked out from (someone left or joined since),
-    // nothing is frozen and the next run works them out again.
-    await client.query('SELECT id FROM challenges WHERE id = $1 FOR UPDATE', [
-      challengeId,
-    ]);
+    // nothing is frozen and the next run works them out again. A challenge
+    // replaced since the caller read it is also refused.
+    const challenge = await client.query(
+      `SELECT id FROM challenges
+        WHERE id = $1
+          AND ($2::timestamptz IS NULL
+               OR created_at BETWEEN $2::timestamptz - interval '1 millisecond'
+                                 AND $2::timestamptz + interval '1 millisecond')
+        FOR UPDATE`,
+      [challengeId, challengeCreatedAt ?? null]
+    );
+    if (!challenge.rowCount) return false;
     // Challenge row first, then member rows: the order leaving, joining and
     // a save take them (a save rechecks the marker under them).
     const current = await client.query(
@@ -1104,11 +1131,20 @@ async function listOpenChallenges(): Promise<ChallengeRow[]> {
   });
 }
 
-async function markEnded(challengeId: string): Promise<void> {
+async function markEnded(
+  challengeId: string,
+  challengeCreatedAt?: Date
+): Promise<void> {
   await withSystem((client) =>
     client.query(
-      'UPDATE challenges SET ended_at = now(), updated_at = now() WHERE id = $1 AND ended_at IS NULL',
-      [challengeId]
+      `UPDATE challenges
+          SET ended_at = now(), updated_at = now()
+        WHERE id = $1
+          AND ended_at IS NULL
+          AND ($2::timestamptz IS NULL
+               OR created_at BETWEEN $2::timestamptz - interval '1 millisecond'
+                                 AND $2::timestamptz + interval '1 millisecond')`,
+      [challengeId, challengeCreatedAt ?? null]
     )
   );
 }
@@ -1127,26 +1163,7 @@ async function getMemberEntries(
     // row), from the member's own rows only.
     const { rows } = await client.query(
       `WITH sessions AS (
-         SELECT pe.id, json_build_object(
-                  'source', pe.source,
-                  'finished_at', pe.finished_at,
-                  'edited', pe.updated_at > pe.created_at OR EXISTS (
-                    SELECT 1 FROM exercise_entries pe_e
-                     WHERE pe_e.exercise_preset_entry_id = pe.id
-                       AND pe_e.user_id = pe.user_id
-                       AND pe_e.updated_at > pe_e.created_at),
-                  'has_plan_assignment', EXISTS (
-                    SELECT 1 FROM exercise_entries pe_e
-                     WHERE pe_e.exercise_preset_entry_id = pe.id
-                       AND pe_e.user_id = pe.user_id
-                       AND pe_e.workout_plan_assignment_id IS NOT NULL),
-                  'sets', COALESCE((
-                    SELECT json_agg(json_build_object(
-                             'completed_at', pe_s.completed_at, 'started_at', pe_s.started_at))
-                      FROM exercise_entry_sets pe_s
-                      JOIN exercise_entries pe_e ON pe_e.id = pe_s.exercise_entry_id
-                     WHERE pe_e.exercise_preset_entry_id = pe.id
-                       AND pe_e.user_id = pe.user_id), '[]'::json)) AS session
+         SELECT pe.id, ${plannedSessionJsonSql('pe', 'pe')} AS session
            FROM exercise_preset_entries pe
           WHERE pe.user_id = $1
             AND pe.id IN (
@@ -1159,6 +1176,7 @@ async function getMemberEntries(
               e.avg_heart_rate, e.max_heart_rate, e.exercise_name, e.category, e.source,
               e.exercise_id, e.distance, e.active_calories, e.calories_burned,
               e.calories_applied, e.calorie_link_id, e.calorie_link_resolution,
+              e.calorie_link_role,
               CASE WHEN e.calorie_link_id IS NOT NULL THEN ARRAY(
                 SELECT l.source FROM exercise_entries l
                  WHERE l.user_id = e.user_id
@@ -1170,7 +1188,7 @@ async function getMemberEntries(
                  LEFT JOIN exercise_entry_hr_zones z
                    ON z.exercise_entry_id = e.id AND z.zone_index = zi
                 HAVING SUM(COALESCE(z.seconds_in_zone, 0)) > 0) AS zone_seconds,
-              e.updated_at > e.created_at AS edited,
+              ${plannedEntryEditedSql('e')} AS edited,
               (SELECT json_agg(json_build_object(
                         'weight', s.weight, 'reps', s.reps, 'set_type', s.set_type,
                         'completed_at', s.completed_at, 'started_at', s.started_at))

@@ -54,6 +54,27 @@ jest.mock('radon-ide', () => ({
   preview: jest.fn(),
 }));
 
+// `expo-location/next` loads a native module Jest does not have. The app only
+// uses it on Android phones without Play Services; tests that cover that path
+// override this mock.
+jest.mock('expo-location/next', () => ({
+  LocationProfile: {
+    DEFAULT: 'default',
+    AUTOMOTIVE_NAVIGATION: 'automotiveNavigation',
+    OTHER_NAVIGATION: 'otherNavigation',
+    FITNESS: 'fitness',
+    AIRBORNE: 'airborne',
+    LOW_POWER: 'lowPower',
+  },
+  Location: {
+    getPosition: jest.fn(),
+    watchPosition: jest.fn(),
+    ensureBackgroundSessionStarted: jest.fn(),
+    stopBackgroundSession: jest.fn(),
+    getBackgroundSessionStatus: jest.fn(),
+  },
+}));
+
 // Mock expo-asset
 jest.mock('expo-asset', () => ({
   Asset: {
@@ -90,6 +111,7 @@ jest.mock('react-native-nitro-modules', () => ({
 // Mock @kingstinct/react-native-healthkit
 jest.mock('@kingstinct/react-native-healthkit', () => ({
   requestAuthorization: jest.fn().mockResolvedValue(true),
+  requestPerObjectReadAuthorization: jest.fn().mockResolvedValue(undefined),
   queryQuantitySamples: jest.fn(),
   queryQuantitySamplesWithAnchor: jest.fn().mockResolvedValue({
     samples: [],
@@ -360,6 +382,7 @@ jest.mock('react-native-gesture-handler', () => {
       Simultaneous: makeChainableGesture,
       Exclusive: makeChainableGesture,
       Native: makeChainableGesture,
+      Manual: makeChainableGesture,
     },
     Swipeable: View,
     TouchableOpacity: View,
@@ -916,6 +939,9 @@ jest.mock('expo-crypto', () => {
 
   return {
     __esModule: true,
+    CryptoDigestAlgorithm: { SHA256: 'SHA-256' },
+    digestStringAsync: async (_algorithm, data) =>
+      require('crypto').createHash('sha256').update(data).digest('hex'),
     randomUUID: () => webcrypto.randomUUID(),
     getRandomBytes: (count) => webcrypto.getRandomValues(new Uint8Array(count)),
     AESEncryptionKey: WatchTelemetryTestKey,
@@ -1040,4 +1066,11 @@ jest.mock('expo-sqlite', () => ({
   openDatabaseAsync: jest.fn(() =>
     Promise.reject(new Error('expo-sqlite is not available in tests'))
   ),
+}));
+
+// Native module; a test that cares about the lock asserts on these mocks.
+jest.mock('expo-screen-orientation', () => ({
+  lockAsync: jest.fn(() => Promise.resolve()),
+  unlockAsync: jest.fn(() => Promise.resolve()),
+  OrientationLock: { PORTRAIT_UP: 3, LANDSCAPE: 5 },
 }));

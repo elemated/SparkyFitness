@@ -1,11 +1,13 @@
 import { apiFetch, normalizeUrl } from './apiClient';
 import { AI_TIMEOUT_MS } from '../../utils/concurrency';
-import type {
-  FoodPhotoEstimateErrorCode,
-  FoodPhotoEstimateResponse,
-  BarcodeLookupResponse,
-  NormalizedFood,
-  NutritionLabelScanResult,
+import {
+  FOOD_ESTIMATE_TEXT_MAX_LENGTH,
+  type FoodPhotoEstimateErrorCode,
+  type FoodPhotoEstimateResponse,
+  type FoodPhotoScaleContext,
+  type BarcodeLookupResponse,
+  type NormalizedFood,
+  type NutritionLabelScanResult,
 } from '@workspace/shared';
 import { readSavedBarcodeResult } from '../../offline/foodLibrary';
 import { withOfflineFallback } from '../../offline/withOfflineFallback';
@@ -73,7 +75,7 @@ export async function _lookupBarcode(
   barcode: string
 ): Promise<BarcodeLookupResult> {
   return apiFetch<BarcodeLookupResult>({
-    endpoint: `/api/foods/barcode/${barcode}`,
+    endpoint: `/api/foods/barcode/${encodeURIComponent(barcode)}`,
     serviceName: 'External Food Search',
     operation: 'barcode lookup',
   });
@@ -482,6 +484,7 @@ export interface NormalizedFoodVariant {
   caffeine_mg?: number;
   water_ml?: number;
   alcohol_g?: number;
+  added_sugars?: number | null;
   is_default: boolean;
   glycemic_index?: string;
   custom_nutrients?: Record<string, string | number>;
@@ -544,8 +547,10 @@ export function _transformNormalizedFood(
     caffeine_mg: v.caffeine_mg,
     water_ml: v.water_ml,
     alcohol_g: v.alcohol_g,
+    added_sugars: v.added_sugars,
     vitamin_a: v.vitamin_a,
     vitamin_c: v.vitamin_c,
+    custom_nutrients: v.custom_nutrients ?? undefined,
   });
 
   // FoodEntryAddScreen selects ext-0 (first variant) by default. Prefer the
@@ -585,6 +590,8 @@ export function _transformNormalizedFood(
     image_url: food.image_url ?? null,
     image_source_url: food.image_source_url ?? null,
     images: food.images,
+    health_score: food.health_score,
+    nutri_score_category: food.nutri_score_category,
   };
 }
 
@@ -684,7 +691,7 @@ async function lookupBarcodeOnServer(
   const response = await apiFetch<
     V2BarcodeResponse & Omit<BarcodeLookupResponse, 'food' | 'source'>
   >({
-    endpoint: `/api/v2/foods/barcode/${barcode}${qs ? `?${qs}` : ''}`,
+    endpoint: `/api/v2/foods/barcode/${encodeURIComponent(barcode)}${qs ? `?${qs}` : ''}`,
     serviceName: 'External Food Search',
     operation: 'barcode lookup (v2)',
     signal,
@@ -751,6 +758,14 @@ export interface ImagePayload {
   mimeType: string;
 }
 
+/** A text-only estimate (#1703): describe the meal in words, no photos. */
+export interface EstimateFoodTextInput {
+  description: string;
+  totalWeight?: number;
+  weightUnit?: 'g' | 'oz';
+  signal?: AbortSignal;
+}
+
 export interface EstimateFoodPhotoInput {
   /** One or more images for a single estimate. Preferred over base64Image/mimeType. */
   images?: ImagePayload[];
@@ -761,6 +776,8 @@ export interface EstimateFoodPhotoInput {
   description?: string;
   totalWeight?: number;
   weightUnit?: 'g' | 'oz';
+  /** ARKit table-plane size, when the photo was captured with AR scale. */
+  scaleContext?: FoodPhotoScaleContext;
   signal?: AbortSignal;
 }
 
@@ -801,22 +818,50 @@ export async function estimateFoodPhoto(
       : input.base64Image && input.mimeType
         ? [{ base64Image: input.base64Image, mimeType: input.mimeType }]
         : [];
-  if (images.length === 0) {
+  const description = input.description ?? '';
+  const trimmedDescription = description.trim();
+  if (images.length === 0 && trimmedDescription === '') {
     throw new FoodPhotoEstimateError(
       'INVALID_REQUEST',
-      'At least one image is required.'
+      'At least one image or a meal description is required.'
+    );
+  }
+  if (
+    images.length === 0 &&
+    description.length > FOOD_ESTIMATE_TEXT_MAX_LENGTH
+  ) {
+    throw new FoodPhotoEstimateError(
+      'INVALID_REQUEST',
+      `Description must be at most ${FOOD_ESTIMATE_TEXT_MAX_LENGTH} characters.`
     );
   }
 
-  const body: Record<string, unknown> = {
-    images: images.map((img) => ({
+  const body: Record<string, unknown> = {};
+  if (images.length > 0) {
+    body.images = images.map((img) => ({
       image: img.base64Image,
       mime_type: img.mimeType,
-    })),
-  };
-  if (input.description !== undefined) body.description = input.description;
+    }));
+  }
+  if (images.length === 0) {
+    body.description = trimmedDescription;
+  } else if (input.description !== undefined) {
+    body.description = input.description;
+  }
   if (input.totalWeight !== undefined) body.total_weight = input.totalWeight;
   if (input.weightUnit !== undefined) body.weight_unit = input.weightUnit;
+  if (images.length > 0 && input.scaleContext !== undefined) {
+    body.scaleContext = {
+      frameWidthCm: input.scaleContext.frameWidthCm,
+      frameHeightCm: input.scaleContext.frameHeightCm,
+      ...(input.scaleContext.cameraDistanceCm !== undefined
+        ? { cameraDistanceCm: input.scaleContext.cameraDistanceCm }
+        : {}),
+      ...(input.scaleContext.imageNumber !== undefined
+        ? { imageNumber: input.scaleContext.imageNumber }
+        : {}),
+    };
+  }
 
   let response: Response;
   try {

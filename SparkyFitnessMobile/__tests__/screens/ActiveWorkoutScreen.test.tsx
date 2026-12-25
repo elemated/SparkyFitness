@@ -46,6 +46,20 @@ jest.mock('../../src/hooks/usePreferences', () => ({
   usePreferences: jest.fn(() => ({ preferences: null })),
 }));
 
+// Warm-ups read the bar weight; the standard set stands in for the server's.
+jest.mock('../../src/hooks/usePlateInventory', () => {
+  const { presetInventory } = jest.requireActual('@workspace/shared');
+  return {
+    usePlateInventory: (unit: 'kg' | 'lbs') => ({
+      inventory: presetInventory(unit),
+      hasSaved: false,
+      isLoading: false,
+      isError: false,
+      refetch: jest.fn(),
+    }),
+  };
+});
+
 jest.mock('../../src/hooks/useExerciseImageSource', () => ({
   useExerciseImageSource: jest.fn(() => ({
     getImageSource: jest.fn(() => null),
@@ -71,6 +85,14 @@ const mockGetWorkout = getWorkout as jest.MockedFunction<typeof getWorkout>;
 const mockUpdateWorkout = updateWorkout as jest.MockedFunction<
   typeof updateWorkout
 >;
+
+const mockQueueActiveWorkoutForUpload = jest.fn(
+  async (_args: { finishedAt: string | null }): Promise<string | null> => null
+);
+jest.mock('../../src/offline/workoutHandOver', () => ({
+  queueActiveWorkoutForUpload: (args: { finishedAt: string | null }) =>
+    mockQueueActiveWorkoutForUpload(args),
+}));
 
 jest.mock('../../src/hooks/useSelectedExercise', () => ({
   useSelectedExercise: jest.fn(),
@@ -218,6 +240,28 @@ jest.mock('../../src/components/ActiveWorkoutFocusView', () => {
                       />
                     )
                   )}
+                  {/* A superset page editor: reports its inputs (no RPE). */}
+                  <Pressable
+                    testID={`focus-superset-reps-${key}`}
+                    onPress={() => {
+                      registerHandle();
+                      onActivateSet?.(key, 'reps', {
+                        fields: ['weight', 'reps'],
+                      });
+                    }}
+                  />
+                  {(['weight', 'duration'] as const).map((field) => (
+                    <Pressable
+                      key={field}
+                      testID={`focus-hold-${field}-${key}`}
+                      onPress={() => {
+                        registerHandle();
+                        onActivateSet?.(key, field, {
+                          fields: ['weight', 'duration'],
+                        });
+                      }}
+                    />
+                  ))}
                   <Pressable
                     testID={`focus-rpe-${key}`}
                     onPress={() => {
@@ -813,6 +857,35 @@ describe('ActiveWorkoutScreen keyboard accessory bar', () => {
     expect(mockAccessoryHandles['101'].advance).toHaveBeenCalledTimes(1);
   });
 
+  it('skips RPE for an editor without it: Next Set on a finished superset row', () => {
+    const { getByTestId, getByText, queryByText } = renderScreen();
+    fireEvent.press(getByTestId('focus-superset-reps-101'));
+    expect(queryByText('Next')).toBeNull();
+    fireEvent.press(getByText('Next Set'));
+    expect(mockAccessoryHandles['101'].advance).toHaveBeenCalledTimes(1);
+  });
+
+  it("walks a reporting editor's own fields: weight to seconds, then Next Set", () => {
+    const { getByTestId, getByText, queryByText } = renderScreen();
+    fireEvent.press(getByTestId('focus-hold-weight-101'));
+    expect(queryByText('Next Set')).toBeNull();
+    fireEvent.press(getByText('Next'));
+    expect(mockAccessoryHandles['101'].focusField).toHaveBeenCalledWith(
+      'duration'
+    );
+    fireEvent.press(getByTestId('focus-hold-duration-101'));
+    expect(queryByText('Next')).toBeNull();
+    expect(getByText('Next Set')).toBeTruthy();
+  });
+
+  it('offers Log, not Next to RPE, on an unlogged superset set', () => {
+    const { getByTestId, getByText, queryByText } = renderScreen();
+    fireEvent.press(getByTestId('focus-superset-reps-102'));
+    expect(queryByText('Next')).toBeNull();
+    fireEvent.press(getByText('Log'));
+    expect(mockAccessoryHandles['102'].log).toHaveBeenCalledTimes(1);
+  });
+
   it("keeps Log (and no Next Set) on an uncompleted set's last field", () => {
     const { getByTestId, getByText, queryByText } = renderScreen();
     fireEvent.press(getByTestId('focus-rpe-102'));
@@ -1295,6 +1368,21 @@ describe('ActiveWorkoutScreen finish flow with a failing flush', () => {
     expect(navigation.goBack).toHaveBeenCalled();
   });
 
+  it('keeps the workout on this phone for the upload queue when chosen (#4070)', async () => {
+    const { getByText } = renderScreen();
+    await endWorkoutIntoFailedSaveAlert(getByText);
+    mockQueueActiveWorkoutForUpload.mockResolvedValueOnce('row-1');
+
+    await act(async () => {
+      lastAlertButton('Keep on this phone').onPress?.();
+    });
+
+    expect(mockQueueActiveWorkoutForUpload).toHaveBeenLastCalledWith({
+      finishedAt: expect.any(String),
+    });
+    expect(useActiveWorkoutStore.getState().session).toBeNull();
+  });
+
   it('keeps the workout when the second confirmation is cancelled', async () => {
     const { getByText } = renderScreen();
     await endWorkoutIntoFailedSaveAlert(getByText);
@@ -1332,6 +1420,7 @@ describe('ActiveWorkoutScreen finish success celebration', () => {
   });
 
   afterEach(() => {
+    mockGetActiveServerConfig.mockReset();
     jest.restoreAllMocks();
     jest.useRealTimers();
   });
@@ -1361,6 +1450,17 @@ describe('ActiveWorkoutScreen finish success celebration', () => {
   });
 
   it('replaces to WorkoutComplete with a snapshot taken before clearing the store', async () => {
+    mockGetActiveServerConfig.mockResolvedValue({
+      id: 'config-1',
+      url: 'https://example.com',
+      apiKey: 'key',
+    });
+    const finishedAt = Date.parse('2026-07-01T10:00:00Z');
+    jest.setSystemTime(finishedAt);
+    mockUpdateWorkout.mockImplementationOnce(async () => {
+      jest.setSystemTime(finishedAt + 5000);
+      return makeSession();
+    });
     useActiveWorkoutStore.getState().startWorkout(makeSession(), {
       createdByLiveStart: true,
       plannedSetValues: [[{ weight: 80, reps: 5, duration: null }]],
@@ -1380,7 +1480,7 @@ describe('ActiveWorkoutScreen finish success celebration', () => {
     expect(params.completedSetIds['102']).toBeTruthy();
     expect(params.completedSetIds['101']).toBeTruthy();
     expect(params.prSetIds).toEqual({});
-    expect(typeof params.finishedAt).toBe('number');
+    expect(params.finishedAt).toBe(finishedAt);
     // The update-preset prompt inputs ride the same pre-clear snapshot.
     expect(params.sourcePresetId).toBe(42);
     expect(params.sourceServerConfigId).toBe('config-1');
@@ -1542,6 +1642,34 @@ describe('ActiveWorkoutScreen long-workout duration adjust', () => {
     });
 
     expect(startedAtAtFlush).toBe(lastCompletedAt - 20 * MIN);
+    expect(navigation.replace).toHaveBeenCalledWith(
+      'WorkoutComplete',
+      expect.anything()
+    );
+  });
+
+  it('offers Save this phone’s sets on a 409 conflict and finishes after resolving (#4092)', async () => {
+    const resolveConflictWithLocalCopy = jest.fn(async () => true);
+    (useActiveWorkoutAutosave as jest.Mock).mockReturnValue({
+      flush: jest.fn(async () => false),
+      wasLastFailureConflict: jest.fn(() => true),
+      resolveConflictWithLocalCopy,
+    });
+    const start = useActiveWorkoutStore.getState().startedAt!;
+    act(() => {
+      jest.setSystemTime(start + 2 * MIN);
+      useActiveWorkoutStore.getState().completeSet('102');
+    });
+
+    const { getByText } = renderScreen();
+    await endWorkout(getByText);
+
+    expect(lastAlertTitle()).toBe('Workout changed elsewhere');
+    await act(async () => {
+      lastAlertButton("Save this phone's sets").onPress?.();
+    });
+
+    expect(resolveConflictWithLocalCopy).toHaveBeenCalledTimes(1);
     expect(navigation.replace).toHaveBeenCalledWith(
       'WorkoutComplete',
       expect.anything()
@@ -1937,6 +2065,22 @@ describe('ActiveWorkoutScreen focus view', () => {
       expect(mockPrCard.props.exerciseName).toBe('Deadlift');
       act(() => mockPrCard.props.onClose());
     });
+
+    it('keeps the record but skips the PR card when Celebrate records is off', () => {
+      useAppPreferencesStore.setState({ focusCelebrateRecords: false });
+      useAppPreferencesStore.getState().setActiveWorkoutMetricColumn('rpe');
+      useActiveWorkoutStore
+        .getState()
+        .capturePrBaseline('x-ex-c', { weight: 50, reps: 8 });
+      const { getByTestId } = renderScreen();
+      logLast(getByTestId);
+      expect(useActiveWorkoutStore.getState().prSetIds).toEqual({
+        '301': true,
+      });
+      act(() => mockEffortSheet.props.onSave(9));
+      expect(mockPrCard.props).toBeNull();
+      useAppPreferencesStore.setState({ focusCelebrateRecords: true });
+    });
   });
 
   it('opens the Exercises sheet from the header list button', () => {
@@ -2240,6 +2384,56 @@ describe('ActiveWorkoutScreen focus view', () => {
       expect(queryByTestId('plate-sheet')).toBeNull();
       fireEvent.press(getByText('Calculator'));
       expect(getByTestId('plate-sheet')).toBeTruthy();
+    });
+
+    it('offers left and right sides on a reps-per-side exercise', () => {
+      __resetActiveWorkoutStoreForTests();
+      const session = makeSession();
+      (session.exercises[0].exercise_snapshot as any).load_convention =
+        'per_side';
+      useActiveWorkoutStore.getState().startWorkout(session);
+      const { getByTestId, getByText } = renderScreen();
+
+      fireEvent.press(getByTestId('focus-set-type'));
+      expect(getByText('Left side')).toBeTruthy();
+      expect(getByText('Right side')).toBeTruthy();
+      expect(getByText('Add other side')).toBeTruthy();
+    });
+
+    it('offers no sides on a weight-per-hand exercise', () => {
+      __resetActiveWorkoutStoreForTests();
+      const session = makeSession();
+      (session.exercises[0].exercise_snapshot as any).load_convention =
+        'per_hand';
+      useActiveWorkoutStore.getState().startWorkout(session);
+      const { getByTestId, getByText, queryByText } = renderScreen();
+
+      fireEvent.press(getByTestId('focus-set-type'));
+      expect(getByText('Warm-up')).toBeTruthy();
+      expect(queryByText('Left side')).toBeNull();
+      expect(queryByText('Add other side')).toBeNull();
+    });
+
+    it('offers sides once the running workout learns the exercise is per side', () => {
+      __resetActiveWorkoutStoreForTests();
+      const session = makeSession();
+      (session.exercises[0].exercise_snapshot as any).load_convention =
+        'per_hand';
+      useActiveWorkoutStore.getState().startWorkout(session);
+      const { getByTestId, getByText, queryByText } = renderScreen();
+
+      // Edited to Reps per side from the library while the workout runs.
+      act(() => {
+        useActiveWorkoutStore.getState().refreshExerciseSettings({
+          id: session.exercises[0].exercise_snapshot!.id as string,
+          load_convention: 'per_side',
+        });
+      });
+
+      fireEvent.press(getByTestId('focus-set-type'));
+      expect(getByText('Left side')).toBeTruthy();
+      expect(getByText('Add other side')).toBeTruthy();
+      expect(queryByText('Weight per hand')).toBeNull();
     });
 
     it('offers the plate calculator from the set-type menu on a barbell exercise', () => {

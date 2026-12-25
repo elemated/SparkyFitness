@@ -7,6 +7,8 @@ import {
   Text,
   TouchableOpacity,
   View,
+  ScrollView,
+  useWindowDimensions,
 } from 'react-native';
 import Animated, { FadeIn, FadeOut } from 'react-native-reanimated';
 import { Image } from 'expo-image';
@@ -69,10 +71,11 @@ const ProgressPhotoTimelapseScreen: React.FC<Props> = ({
 }) => {
   const { t } = useTranslation();
   const dateLocale = i18n.language.startsWith('pl') ? 'pl-PL' : 'en-US';
-  const [accentPrimary, mutedColor] = useCSSVariable([
+  const [accentPrimary, accentFill, mutedColor] = useCSSVariable([
     '--color-accent-primary',
+    '--color-accent-fill',
     '--color-icon-decorative',
-  ]) as [string, string];
+  ]) as [string, string, string];
 
   const angle: PhotoType = route.params?.angle ?? 'front';
 
@@ -254,6 +257,8 @@ const ProgressPhotoTimelapseScreen: React.FC<Props> = ({
   const current = frames[index];
   const currentPhoto = current?.photos[angle];
 
+  const { height: windowHeight } = useWindowDimensions();
+
   const body = () => {
     if (isLoading) {
       return (
@@ -286,8 +291,15 @@ const ProgressPhotoTimelapseScreen: React.FC<Props> = ({
             duration of its exit animation, so the two overlap into a real
             cross-fade rather than a cut. */}
         <View
-          className="bg-surface rounded-xl overflow-hidden mx-4"
-          style={{ aspectRatio: 3 / 4 }}
+          className="bg-surface rounded-xl overflow-hidden"
+          // The photo never takes the whole of a short (landscape) window, so
+          // the controls under it stay in reach.
+          style={{
+            aspectRatio: 3 / 4,
+            width: '100%',
+            maxWidth: windowHeight * 0.65 * (3 / 4),
+            alignSelf: 'center',
+          }}
         >
           <Animated.View
             key={currentPhoto.id}
@@ -346,7 +358,7 @@ const ProgressPhotoTimelapseScreen: React.FC<Props> = ({
             onPress={togglePlay}
             hitSlop={10}
             className="w-14 h-14 rounded-full items-center justify-center"
-            style={{ backgroundColor: accentPrimary }}
+            style={{ backgroundColor: accentFill }}
             accessibilityRole="button"
             accessibilityLabel={
               isRunning
@@ -385,7 +397,12 @@ const ProgressPhotoTimelapseScreen: React.FC<Props> = ({
   return (
     <View className="flex-1 bg-background">
       {header}
-      <View className="pt-2">{body()}</View>
+      <ScrollView
+        className="flex-1"
+        contentContainerClassName="pt-2 pb-safe-or-4"
+      >
+        {body()}
+      </ScrollView>
 
       <DateRangeSheet
         ref={(node) => rangeSheet.set(node)}

@@ -1,6 +1,8 @@
 import { resolveMockDataOptions } from '../utils/mockDataOptions.js';
 import express from 'express';
+import { ipKeyGenerator, rateLimit } from 'express-rate-limit';
 import googleHealthIntegrationService from '../integrations/googlehealth/googleHealthService.js';
+import { getClientIp } from '../utils/clientIp.js';
 import googleHealthService from '../services/googleHealthService.js';
 import { log } from '../config/logging.js';
 import authMiddleware from '../middleware/authMiddleware.js';
@@ -14,8 +16,18 @@ import {
   startProviderSync,
   SYNC_ALREADY_RUNNING_RESPONSE,
 } from '../services/providerSyncClaim.js';
+import { validateSyncDateRange } from '../utils/syncDateRange.js';
+import { OAuthStateError } from '../utils/oauthState.js';
 
 const router = express.Router();
+const googleHealthRateLimiter = rateLimit({
+  windowMs: 60_000,
+  limit: 120,
+  standardHeaders: false,
+  legacyHeaders: false,
+  keyGenerator: (req) => ipKeyGenerator(getClientIp(req)),
+});
+router.use(googleHealthRateLimiter);
 
 /**
  * @swagger
@@ -32,7 +44,8 @@ const router = express.Router();
 router.get(
   '/authorize',
   authMiddleware.authenticate,
-  checkPermissionMiddleware('diary'),
+  // Initiating OAuth is self-only, matching /callback and sibling Oura/Fitbit/Strava routes.
+  requireSelfActor,
   async (req, res, next) => {
     try {
       const userId = req.userId;
@@ -68,9 +81,13 @@ router.get(
  *             type: object
  *             required:
  *               - code
+ *               - state
  *             properties:
  *               code:
  *                 type: string
+ *               state:
+ *                 type: string
+ *                 description: The single-use state issued by /authorize and returned by Google.
  */
 router.post(
   '/callback',
@@ -87,15 +104,17 @@ router.post(
         res.status(400).json({ error: 'Invalid request body' });
         return;
       }
-      const { code } = bodyResult.data;
-      const userId = req.userId;
+      const { code, state } = bodyResult.data;
       const baseUrl =
         process.env.SPARKY_FITNESS_FRONTEND_URL || 'http://localhost:8080';
       const redirectUri = `${baseUrl}/googlehealth/callback`;
+      const actorUserId =
+        req.originalUserId || req.authenticatedUserId || req.userId;
       const result = await googleHealthIntegrationService.exchangeCodeForTokens(
-        userId,
+        state,
         code,
-        redirectUri
+        redirectUri,
+        actorUserId
       );
       if (result.success) {
         res
@@ -107,6 +126,14 @@ router.post(
           .json({ message: 'Failed to connect Google Health account.' });
       }
     } catch (error) {
+      // One opaque 400 for every state failure; the reason stays server-side.
+      if (error instanceof OAuthStateError) {
+        log('warn', `Google Health OAuth state rejected (${error.reason}).`);
+        res
+          .status(400)
+          .json({ error: 'Invalid or expired authorization state.' });
+        return;
+      }
       log(
         'error',
         `Error handling Google Health OAuth callback: ${(error as Error).message}`
@@ -147,6 +174,13 @@ router.post(
         return;
       }
       const { startDate, endDate } = bodyResult.data;
+
+      const rangeCheck = validateSyncDateRange(startDate, endDate, {
+        required: false,
+      });
+      if (!rangeCheck.valid) {
+        return res.status(400).json({ error: rangeCheck.error });
+      }
       const { dataSource, saveMockData } = await resolveMockDataOptions(
         req.body,
         req.authenticatedUserId

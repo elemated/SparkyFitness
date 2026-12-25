@@ -1,6 +1,8 @@
 import { useCallback } from 'react';
+import type { AdaptiveTdeeRangeRow } from '@workspace/shared';
 import type { HealthTrendKey } from '../constants/healthTrends';
 import type {
+  BloodPressureTrendPoint,
   CaloriesDataPoint,
   HealthTrendDateRange,
   HealthTrendSeries,
@@ -20,6 +22,11 @@ import { useSleepRange } from './useSleepRange';
 import { useVo2MaxRange } from './useVo2MaxRange';
 import { useHeartRateRange } from './useHeartRateRange';
 import { useMoodRange, type MoodDataPoint } from './useMood';
+import { useBloodPressureTrendRange } from './useBloodPressure';
+import { useAdaptiveTdeeRange } from './useAdaptiveTdeeRange';
+import { addDays } from '../utils/dateUtils';
+import { useToday } from './useDeviceClock';
+import { RANGE_DAYS } from '../types/healthTrends';
 
 interface UseHealthTrendsOptions {
   range: HealthTrendDateRange;
@@ -38,6 +45,7 @@ export type SleepTrendSeries = HealthTrendSeries<SleepTimelineDay> &
 /** The calories page's headline tile shows the window's average, same reasoning as sleep's. */
 export type CaloriesTrendSeries = HealthTrendSeries<CaloriesDataPoint> & {
   averageCalories: number | null;
+  includedDays?: boolean[];
   /** The resolved calorie goal for each day in the window, same order as `data`. */
   calorieGoals: (number | null)[];
 };
@@ -67,6 +75,8 @@ interface HealthTrends {
   heartRate: HeartRateTrendSeries;
   vo2max: HealthTrendSeries<Vo2MaxDataPoint>;
   mood: HealthTrendSeries<MoodDataPoint>;
+  bloodPressure: HealthTrendSeries<BloodPressureTrendPoint>;
+  expenditure: HealthTrendSeries<AdaptiveTdeeRangeRow>;
   refetch: () => Promise<void>;
 }
 
@@ -87,6 +97,9 @@ export function useHealthTrends({
   const isHeartRateEnabled = enabled && activeTrends.includes('heartRate');
   const isVo2MaxEnabled = enabled && activeTrends.includes('vo2max');
   const isMoodEnabled = enabled && activeTrends.includes('mood');
+  const isBloodPressureEnabled =
+    enabled && activeTrends.includes('bloodPressure');
+  const isExpenditureEnabled = enabled && activeTrends.includes('expenditure');
 
   const {
     stepsData,
@@ -116,6 +129,7 @@ export function useHealthTrends({
   const {
     caloriesData,
     averageCalories,
+    includedDays,
     calorieGoals,
     isLoading: isCaloriesLoading,
     isError: isCaloriesError,
@@ -147,6 +161,24 @@ export function useHealthTrends({
     refetch: refetchMood,
   } = useMoodRange({ range, enabled: isMoodEnabled });
 
+  const {
+    bloodPressureData,
+    isLoading: isBloodPressureLoading,
+    isError: isBloodPressureError,
+    refetch: refetchBloodPressure,
+  } = useBloodPressureTrendRange({ range, enabled: isBloodPressureEnabled });
+  const today = useToday();
+  const {
+    days: expenditureDays,
+    isLoading: isExpenditureLoading,
+    isError: isExpenditureError,
+    refetch: refetchExpenditure,
+  } = useAdaptiveTdeeRange({
+    startDate: addDays(today, -(RANGE_DAYS[range] - 1)),
+    endDate: today,
+    enabled: isExpenditureEnabled,
+  });
+
   const refetch = useCallback(async () => {
     await Promise.all([
       isMeasurementsEnabled ? refetchMeasurements() : Promise.resolve(),
@@ -156,6 +188,8 @@ export function useHealthTrends({
       isHeartRateEnabled ? refetchHeartRate() : Promise.resolve(),
       isVo2MaxEnabled ? refetchVo2Max() : Promise.resolve(),
       isMoodEnabled ? refetchMood() : Promise.resolve(),
+      isBloodPressureEnabled ? refetchBloodPressure() : Promise.resolve(),
+      isExpenditureEnabled ? refetchExpenditure() : Promise.resolve(),
     ]);
   }, [
     isMeasurementsEnabled,
@@ -165,6 +199,8 @@ export function useHealthTrends({
     isHeartRateEnabled,
     isVo2MaxEnabled,
     isMoodEnabled,
+    isBloodPressureEnabled,
+    isExpenditureEnabled,
     refetchMeasurements,
     refetchSleep,
     refetchHydration,
@@ -172,6 +208,8 @@ export function useHealthTrends({
     refetchHeartRate,
     refetchVo2Max,
     refetchMood,
+    refetchBloodPressure,
+    refetchExpenditure,
   ]);
 
   return {
@@ -205,6 +243,7 @@ export function useHealthTrends({
     calories: {
       data: caloriesData,
       averageCalories,
+      includedDays,
       calorieGoals,
       isLoading: isCaloriesLoading,
       isError: isCaloriesError,
@@ -227,6 +266,16 @@ export function useHealthTrends({
       data: moodData,
       isLoading: isMoodLoading,
       isError: isMoodError,
+    },
+    bloodPressure: {
+      data: bloodPressureData,
+      isLoading: isBloodPressureLoading,
+      isError: isBloodPressureError,
+    },
+    expenditure: {
+      data: expenditureDays,
+      isLoading: isExpenditureLoading,
+      isError: isExpenditureError,
     },
     refetch,
   };

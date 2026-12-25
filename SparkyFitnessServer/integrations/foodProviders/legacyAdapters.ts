@@ -14,6 +14,7 @@ import {
   searchUsdaFoods,
   getUsdaFoodDetails,
   mapUsdaBarcodeProduct,
+  attachUsdaPortions,
 } from '../usda/usdaService.js';
 import {
   mapFatSecretSearchItem,
@@ -129,6 +130,7 @@ export const legacyUsdaAdapter: FoodProviderAdapter = {
       pageSize
     );
     const items = result.foods || [];
+    await attachUsdaPortions(items, ctx.credentials.app_key, ctx.signal);
     const foods = items.map(mapUsdaBarcodeProduct).filter(Boolean);
     return { foods, pagination: result.pagination };
   },
@@ -137,7 +139,11 @@ export const legacyUsdaAdapter: FoodProviderAdapter = {
     ctx: ProviderCallContext,
     externalId: string
   ): Promise<unknown | null> {
-    const data = await getUsdaFoodDetails(externalId, ctx.credentials.app_key);
+    const data = await getUsdaFoodDetails(
+      externalId,
+      ctx.credentials.app_key,
+      ctx.signal
+    );
     if (data) {
       return mapUsdaBarcodeProduct(data);
     }
@@ -216,7 +222,8 @@ export const legacyMealieAdapter: FoodProviderAdapter = {
       ctx.credentials.base_url,
       ctx.credentials.app_key,
       ctx.userId,
-      ctx.providerId
+      ctx.providerId,
+      ctx.signal
     );
     if (result) {
       const { food: mealieFood, variant } = result;
@@ -233,25 +240,27 @@ export const legacyMealieAdapter: FoodProviderAdapter = {
 export const legacyTandoorAdapter: FoodProviderAdapter = {
   async search(
     ctx: ProviderCallContext,
-    query: string
+    query: string,
+    page: number
   ): Promise<ProviderSearchResult> {
-    const results = await searchTandoorFoods(
+    const result = await searchTandoorFoods(
       query,
       ctx.credentials.base_url,
       ctx.credentials.app_key,
       ctx.userId,
-      ctx.providerId
+      ctx.providerId,
+      page
     );
-    const foods = results || [];
-    return {
-      foods,
-      pagination: {
-        page: 1,
-        pageSize: foods.length,
-        totalCount: foods.length,
-        hasMore: false,
-      },
-    };
+    const foods = Array.isArray(result) ? result : result?.items || [];
+    const pagination = Array.isArray(result)
+      ? {
+          page: 1,
+          pageSize: foods.length,
+          totalCount: foods.length,
+          hasMore: false,
+        }
+      : result.pagination;
+    return { foods, pagination };
   },
 
   async getDetails(
@@ -263,7 +272,8 @@ export const legacyTandoorAdapter: FoodProviderAdapter = {
       ctx.credentials.base_url,
       ctx.credentials.app_key,
       ctx.userId,
-      ctx.providerId
+      ctx.providerId,
+      ctx.signal
     );
     if (result) {
       const { food: tandoorFood, variant } = result;
@@ -280,25 +290,27 @@ export const legacyTandoorAdapter: FoodProviderAdapter = {
 export const legacyNorishAdapter: FoodProviderAdapter = {
   async search(
     ctx: ProviderCallContext,
-    query: string
+    query: string,
+    page: number
   ): Promise<ProviderSearchResult> {
-    const results = await searchNorishFoods(
+    const result = await searchNorishFoods(
       query,
       ctx.credentials.base_url,
       ctx.credentials.app_key,
       ctx.userId,
-      ctx.providerId
+      ctx.providerId,
+      page
     );
-    const foods = results || [];
-    return {
-      foods,
-      pagination: {
-        page: 1,
-        pageSize: foods.length,
-        totalCount: foods.length,
-        hasMore: false,
-      },
-    };
+    const foods = Array.isArray(result) ? result : result?.items || [];
+    const pagination = Array.isArray(result)
+      ? {
+          page: 1,
+          pageSize: foods.length,
+          totalCount: foods.length,
+          hasMore: false,
+        }
+      : result.pagination;
+    return { foods, pagination };
   },
 
   async getDetails(
@@ -310,7 +322,8 @@ export const legacyNorishAdapter: FoodProviderAdapter = {
       ctx.credentials.base_url,
       ctx.credentials.app_key,
       ctx.userId,
-      ctx.providerId
+      ctx.providerId,
+      ctx.signal
     );
     if (result) {
       const { food: norishFood, variant } = result;

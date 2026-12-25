@@ -36,6 +36,12 @@ SparkyFitness to samodzielnie hostowana platforma do śledzenia aktywności fizy
 
 Przechowuje dane zdrowotne i zarządza nimi na infrastrukturze, którą kontrolujesz, bez polegania na usługach firm trzecich.
 
+**Demo na żywo:** wypróbuj SparkyFitness na [demo.sparkyfitness.com](https://demo.sparkyfitness.com/) bez instalowania czegokolwiek.
+
+## Home Assistant
+
+Pokazuj dzisiejsze kalorie, makroskładniki, treningi i więcej w [Home Assistant](https://www.home-assistant.io/) oraz zapisuj wodę, leki, mycie zębów i wagę z poziomu automatyzacji. Potrzebny jest działający serwer SparkyFitness i klucz API. Zobacz [przewodnik konfiguracji](https://codewithcj.github.io/SparkyFitness/features/home-assistant).
+
 ## Główne funkcje
 
 - Śledzenie odżywiania, ćwiczeń, nawodnienia, snu, postu, nastroju i pomiarów ciała
@@ -88,6 +94,7 @@ SparkyFitness integruje się z zewnętrznymi platformami, urządzeniami ubieraln
 - **Oura**
 - **Withings**
 - **COROS**
+- **Huawei Health** (nietestowane)
 - **Amazfit / Zepp** (eksperymentalnie, przez ZeppBridge)
 
 ### Treningi i śledzenie aktywności
@@ -99,13 +106,15 @@ SparkyFitness integruje się z zewnętrznymi platformami, urządzeniami ubieraln
 
 ### Bazy danych żywności i żywienia
 
+W aplikacji dostępnych jest trzynastu dostawców: poniższe bazy danych (z wyjątkiem Nutritionix), a także Mealie i Tandoor w sekcji Menedżery przepisów.
+
 - **Open Food Facts**
 - **USDA FoodData Central**
 - **CookTool** (referencyjne składniki USDA)
 - **NutrientGraph** (wielojęzyczna grafowa baza danych z zestawami danych USDA i francuskiego CIQUAL)
 - **food-info.org** (panel składu żywności)
 - **FatSecret**
-- **Nutritionix**
+- **Nutritionix** (przestarzały; nadal można go przeszukiwać tam, gdzie skonfigurowano już aktywnego dostawcę Nutritionix; nie wlicza się do 13)
 - **Swiss Food Database**
 - **Canadian Nutrient File (Health Canada)**
 - **Swedish Food Agency (Livsmedelsverket)**

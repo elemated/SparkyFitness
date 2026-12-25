@@ -1,3 +1,4 @@
+import type { PoolClient } from 'pg';
 import { getClient } from '../db/poolManager.js';
 import { log } from '../config/logging.js';
 // @ts-expect-error TS(7016): Could not find a declaration file for module 'pg-f... Remove this comment to see the full error message
@@ -9,6 +10,17 @@ import {
   dayOfWeek,
   localDateToDay,
 } from '@workspace/shared';
+
+// One year, the span an open-ended plan has always filled. A longer plan fills a
+// year from its first written day; saving it again moves that year forward.
+export const TEMPLATE_HORIZON_DAYS = 365;
+// About 137 entries a day for a full year; a heavy real plan writes a few dozen.
+export const MAX_TEMPLATE_FOOD_ENTRIES = 50_000;
+// Day strings compare as text, so a five-digit year would sort before 9999.
+const LAST_DAY = '9999-12-31';
+const withinLastDay = (day: string) =>
+  day.length > LAST_DAY.length ? LAST_DAY : day;
+
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 async function deleteFoodEntriesByMealPlanId(mealPlanId: any, userId: any) {
   const client = await getClient(userId); // User-specific operation
@@ -30,56 +42,47 @@ async function deleteFoodEntriesByMealPlanId(mealPlanId: any, userId: any) {
   }
 }
 
-async function deleteFoodEntriesByTemplateId(
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  templateId: any,
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  userId: any,
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  today: any
+async function deleteFoodEntriesByTemplateIdWithClient(
+  client: PoolClient,
+  templateId: string,
+  userId: string,
+  today: string
 ) {
-  const client = await getClient(userId); // User-specific operation
-  try {
-    const params = [templateId, userId, today];
-    // Only delete from today onwards
-    const query =
-      'DELETE FROM food_entries WHERE meal_plan_template_id = $1 AND user_id = $2 AND entry_date >= $3';
-    // 1. Identify food_entry_meals to delete (orphaned by this operation)
-    const entryMealsQuery = `
+  const params = [templateId, userId, today];
+  // Only delete from today onwards
+  const query =
+    'DELETE FROM food_entries WHERE meal_plan_template_id = $1 AND user_id = $2 AND entry_date >= $3';
+  // 1. Identify food_entry_meals to delete (orphaned by this operation)
+  const entryMealsQuery = `
       SELECT DISTINCT food_entry_meal_id
       FROM food_entries
       WHERE meal_plan_template_id = $1 AND user_id = $2 AND entry_date >= $3 AND food_entry_meal_id IS NOT NULL
     `;
-    const entryMealsResult = await client.query(entryMealsQuery, params);
-
-    const entryMealIds = entryMealsResult.rows.map(
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      (r: any) => r.food_entry_meal_id
+  const entryMealsResult = await client.query<{ food_entry_meal_id: string }>(
+    entryMealsQuery,
+    params
+  );
+  const entryMealIds = entryMealsResult.rows.map((r) => r.food_entry_meal_id);
+  // 2. Delete the food entries
+  const result = await client.query(query, params);
+  // 3. Delete the orphaned food_entry_meals. What is left in them was moved to a
+  // past day or added by hand, so it is detached first and stays in the diary.
+  if (entryMealIds.length > 0) {
+    await client.query(
+      `UPDATE food_entries SET food_entry_meal_id = NULL
+        WHERE food_entry_meal_id = ANY($1::uuid[])`,
+      [entryMealIds]
     );
-    // 2. Delete the food entries
-    const result = await client.query(query, params);
-    // 3. Delete the orphaned food_entry_meals
-    if (entryMealIds.length > 0) {
-      await client.query(
-        'DELETE FROM food_entry_meals WHERE id = ANY($1::uuid[])',
-        [entryMealIds]
-      );
-      log(
-        'info',
-        `Deleted ${entryMealIds.length} orphaned food_entry_meals for template ${templateId}`
-      );
-    }
-    return result.rowCount;
-  } catch (error) {
+    await client.query(
+      'DELETE FROM food_entry_meals WHERE id = ANY($1::uuid[])',
+      [entryMealIds]
+    );
     log(
-      'error',
-      `Error deleting food entries for template ${templateId}:`,
-      error
+      'info',
+      `Deleted ${entryMealIds.length} orphaned food_entry_meals for template ${templateId}`
     );
-    throw error;
-  } finally {
-    client.release();
   }
+  return result.rowCount;
 }
 
 async function createFoodEntriesFromTemplate(
@@ -144,14 +147,18 @@ async function createFoodEntriesFromTemplate(
       typeof start_date === 'string'
         ? start_date.slice(0, 10)
         : localDateToDay(start_date);
-    // If end_date is not provided, default to one year from start_date
-    const endDay = end_date
+    // Start from today if template start_date is in the past
+    let currentDay = compareDays(startDay, today) < 0 ? today : startDay;
+    const planEndDay = end_date
       ? typeof end_date === 'string'
         ? end_date.slice(0, 10)
         : localDateToDay(end_date)
-      : addDays(startDay, 365);
-    // Start from today if template start_date is in the past
-    let currentDay = compareDays(startDay, today) < 0 ? today : startDay;
+      : withinLastDay(addDays(startDay, TEMPLATE_HORIZON_DAYS));
+    const horizonEndDay = withinLastDay(
+      addDays(currentDay, TEMPLATE_HORIZON_DAYS - 1)
+    );
+    const endDay =
+      compareDays(planEndDay, horizonEndDay) > 0 ? horizonEndDay : planEndDay;
     const foodEntriesToInsert = [];
     const mealIds = new Set();
     const foodIds = new Set();
@@ -241,13 +248,17 @@ async function createFoodEntriesFromTemplate(
       const key = `${entry.food_id || entry.meal_id}-${entry.meal_type_id}-${dateStr}-${entry.variant_id}`;
       existingFoodEntries.add(key);
     });
-    while (compareDays(currentDay, endDay) <= 0) {
+    let mealOverBudget = false;
+    const rowCapReached = () =>
+      mealOverBudget || foodEntriesToInsert.length >= MAX_TEMPLATE_FOOD_ENTRIES;
+    while (compareDays(currentDay, endDay) <= 0 && !rowCapReached()) {
       const dow = dayOfWeek(currentDay);
       const assignmentsForDay = assignments.filter(
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
         (a: any) => a.day_of_week === dow
       );
       for (const assignment of assignmentsForDay) {
+        if (rowCapReached()) break;
         if (assignment.item_type === 'meal') {
           const mealFoods = mealFoodsMap.get(assignment.meal_id) || [];
           if (mealFoods.length === 0) continue;
@@ -255,6 +266,17 @@ async function createFoodEntriesFromTemplate(
           if (existingFoodEntries.has(entryKey)) continue;
           const meal = mealsMap.get(assignment.meal_id);
           if (!meal) continue;
+          const mealRows = mealFoods.filter(
+            (foodItem: { variant_id: string }) =>
+              variantsMap.has(foodItem.variant_id)
+          ).length;
+          if (
+            foodEntriesToInsert.length + mealRows >
+            MAX_TEMPLATE_FOOD_ENTRIES
+          ) {
+            mealOverBudget = true;
+            break;
+          }
           const mealQuantity = assignment.quantity || 1.0;
           const mealUnit = assignment.unit || 'serving';
           log(
@@ -343,6 +365,7 @@ async function createFoodEntriesFromTemplate(
               variant.caffeine_mg,
               variant.water_ml,
               variant.alcohol_g,
+              variant.added_sugars,
             ]);
           }
           log(
@@ -393,11 +416,18 @@ async function createFoodEntriesFromTemplate(
             variant.caffeine_mg,
             variant.water_ml,
             variant.alcohol_g,
+            variant.added_sugars,
           ]);
           existingFoodEntries.add(entryKey);
         }
       }
       currentDay = addDays(currentDay, 1);
+    }
+    if (rowCapReached()) {
+      log(
+        'warn',
+        `Template ${templateId} stopped at the ${MAX_TEMPLATE_FOOD_ENTRIES} food entry cap`
+      );
     }
     if (foodEntriesToInsert.length > 0) {
       const insertQuery = format(
@@ -407,7 +437,7 @@ async function createFoodEntriesFromTemplate(
                 calories, protein, carbs, fat,
                 saturated_fat, polyunsaturated_fat, monounsaturated_fat, trans_fat,
                 cholesterol, sodium, potassium, dietary_fiber, sugars,
-                vitamin_a, vitamin_c, calcium, iron, meal_id, created_by_user_id, food_entry_meal_id, custom_nutrients, caffeine_mg, water_ml, alcohol_g
+                vitamin_a, vitamin_c, calcium, iron, meal_id, created_by_user_id, food_entry_meal_id, custom_nutrients, caffeine_mg, water_ml, alcohol_g, added_sugars
             ) VALUES %L`,
         foodEntriesToInsert
       );
@@ -438,10 +468,9 @@ async function createFoodEntriesFromTemplate(
   }
 }
 export { deleteFoodEntriesByMealPlanId };
-export { deleteFoodEntriesByTemplateId };
+export { deleteFoodEntriesByTemplateIdWithClient };
 export { createFoodEntriesFromTemplate };
 export default {
   deleteFoodEntriesByMealPlanId,
-  deleteFoodEntriesByTemplateId,
   createFoodEntriesFromTemplate,
 };

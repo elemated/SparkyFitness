@@ -1,6 +1,8 @@
 import { useSyncExternalStore } from 'react';
 import { AppState } from 'react-native';
 
+import { todayInZone } from '@workspace/shared';
+
 import { getDeviceTimezone, getTodayDate } from '../utils/dateUtils';
 
 const CLOCK_POLL_MS = 30_000;
@@ -68,4 +70,28 @@ export function useToday(): string {
  */
 export function useDeviceTimezone(): string {
   return useSyncExternalStore(subscribeToDeviceClock, getDeviceTimezone);
+}
+
+/**
+ * Today's date (YYYY-MM-DD) in the given time zone, moved on when midnight
+ * passes there while the app stays open. For data the server works out in
+ * the account's zone, which can differ from the device's (see `useToday`).
+ */
+export function useTodayInZone(timezone: string): string {
+  return useSyncExternalStore(subscribeToDeviceClock, () =>
+    todayInZone(timezone)
+  );
+}
+
+/**
+ * The current time in milliseconds, rounded down to the minute and moved on
+ * while the app stays open. For a cooldown or age check in a component body,
+ * where a plain `Date.now()` would be memoized once per mount (see
+ * `useToday`). The minute keeps the snapshot stable between renders.
+ */
+export function useNowMs(): number {
+  return useSyncExternalStore(
+    subscribeToDeviceClock,
+    () => Math.floor(Date.now() / 60_000) * 60_000
+  );
 }

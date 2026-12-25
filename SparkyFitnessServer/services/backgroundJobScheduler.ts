@@ -4,10 +4,16 @@ import { scheduleBackupsOnStartup } from './backupScheduler.js';
 import { scheduleOpenFoodFactsAutoSyncOnStartup } from './openFoodFactsAutoSyncScheduler.js';
 import { startProviderSyncSchedulers } from './providerSyncScheduler.js';
 import { cleanupSessions } from '../auth.js';
+import { deleteExpiredJobs } from '../models/labReportScanJobRepository.js';
+import { runFoodSourceSyncTick } from './foodSourceSyncService.js';
 import { deleteExpiredTickets } from './passkeyTicketService.js';
 import { scheduleDemoMidnightReset } from './demoSeedService.js';
 import { log } from '../config/logging.js';
 import { scheduledJobsDisabled } from '../utils/scheduledJobs.js';
+import { backfillSleepScores } from '../models/sleepScoreRepository.js';
+import { isShuttingDown } from '../utils/shutdownHooks.js';
+import { runNightlyWeightPush } from '../integrations/garminconnect/garminWeightPush.js';
+import { runScheduledWaterPush } from '../integrations/garminconnect/garminWaterPush.js';
 import { runNightlyNutritionPush } from '../integrations/intervals/intervalsNutritionPush.js';
 import {
   finalizePeriods,
@@ -35,6 +41,15 @@ const scheduleSessionCleanup = async () => {
       }
     } catch (error) {
       log('error', '[CRON] Passkey ticket cleanup failed:', error);
+    }
+  });
+  // Lab report scan results are medical data held only briefly after they are
+  // read; sweep those and any that were never collected.
+  scheduleJob('lab-scan-job-cleanup', '*/15 * * * *', async () => {
+    try {
+      await deleteExpiredJobs();
+    } catch (error) {
+      log('error', '[CRON] Lab scan job cleanup failed:', error);
     }
   });
 };
@@ -73,6 +88,29 @@ const scheduleChallengeJobs = () => {
   });
 };
 
+// Sparky's sleep score (#3776): scores stored nights that have none yet, in
+// batches, until every person's history is done. Each batch only picks nights
+// with no score, so it is safe to run twice and resumes where it stopped.
+const MAX_SLEEP_SCORE_BATCHES_PER_TICK = 20;
+const scheduleSleepScoreBackfill = () => {
+  scheduleJob(
+    'sleep-score-backfill',
+    '*/10 * * * *',
+    async () => {
+      try {
+        for (let i = 0; i < MAX_SLEEP_SCORE_BATCHES_PER_TICK; i += 1) {
+          if (isShuttingDown()) break;
+          const scored = await backfillSleepScores();
+          if (scored === 0) break;
+        }
+      } catch (error) {
+        log('error', '[CRON] Sleep score backfill failed:', error);
+      }
+    },
+    { noOverlap: true }
+  );
+};
+
 /** Registers every scheduled background job after the database is initialized. */
 export async function scheduleBackgroundJobs(): Promise<void> {
   if (scheduledJobsDisabled()) {
@@ -94,8 +132,17 @@ export async function scheduleBackgroundJobs(): Promise<void> {
       noOverlap: true,
     }
   );
+  scheduleJob('garmin-weight-push', '50 23 * * *', runNightlyWeightPush, {
+    noOverlap: true,
+  });
+  // Hourly, so a drink reaches the watch the same day; a person with no new
+  // drink costs one database read and no call to Garmin.
+  scheduleJob('garmin-water-push', '25 * * * *', runScheduledWaterPush, {
+    noOverlap: true,
+  });
   scheduleDemoMidnightReset();
   scheduleChallengeJobs();
+  scheduleSleepScoreBackfill();
   // AI coaches (#2013): each person's check-in times are checked every
   // minute; a slot is claimed once, so it runs on one instance.
   scheduleJob(
@@ -106,6 +153,20 @@ export async function scheduleBackgroundJobs(): Promise<void> {
         await runCoachCheckins();
       } catch (error) {
         log('error', '[CRON] AI coach check-ins failed:', error);
+      }
+    },
+    { noOverlap: true }
+  );
+  // Bulk food source sync: process queued jobs in small batches. Work is
+  // claimed per item, so overlapping ticks and multiple instances are safe.
+  scheduleJob(
+    'food-source-sync',
+    '*/15 * * * * *',
+    async () => {
+      try {
+        await runFoodSourceSyncTick();
+      } catch (error) {
+        log('error', '[CRON] Food source sync failed:', error);
       }
     },
     { noOverlap: true }

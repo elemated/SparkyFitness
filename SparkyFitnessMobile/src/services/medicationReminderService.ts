@@ -17,7 +17,7 @@ import {
 } from './notifications';
 import { useAppPreferencesStore } from '../stores/appPreferencesStore';
 import type { MedicationDetail, MedicationEntry } from '@workspace/shared';
-import { isDoseLogged } from '../utils/medications';
+import { doseEntryLookup, isDoseLogged } from '../utils/medications';
 import { addLog } from './LogService';
 import { markAlarmsRearmed, needsAlarmRearm } from './reminderRearm';
 import { accountGeneration } from '../offline/accountGeneration';
@@ -29,7 +29,7 @@ import {
   flushPendingMedicationNotificationActions,
   syncSnoozedMedicationReminders,
 } from './medicationNotificationHandler';
-import { listEntries } from './api/medicationsApi';
+import { readMedicationEntries } from '../offline/medicationOffline';
 
 const REPEAT_MINUTES = [10, 20, 30];
 // iOS keeps only the 64 soonest pending notifications, so base reminders get a
@@ -487,10 +487,12 @@ async function reconcileMedicationRemindersOnce(
     hasMismatchedEntryDate
   ) {
     try {
-      entries = await listEntries({
-        fromDate: today,
-        toDate: today,
-      });
+      // After a flush only the server knows the dose: an older saved day
+      // would bring its reminder back.
+      entries = await readMedicationEntries(
+        { fromDate: today, toDate: today },
+        { fresh: drainState.flushedDuringDrain }
+      );
     } catch (err) {
       addLog(
         `reconcileMedicationReminders failed to reload entries: ${(err as Error).message}`,
@@ -562,16 +564,19 @@ async function reconcileMedicationRemindersOnce(
     const date = addDays(today, dayOffset);
     const isToday = dayOffset === 0;
     const dueDoses = getDueDosesForDate(medications, date, tz);
+    // Entries only cover today; future doses can't have been logged yet.
+    const loggedEntry = isToday
+      ? doseEntryLookup(medications, entries, date, tz)
+      : null;
 
     const unloggedDoses: DueDose[] = [];
     for (const due of dueDoses) {
       const timeOfDay = due.schedule.time_of_day;
       if (!timeOfDay) continue;
 
-      // Entries only cover today; future doses can't have been logged yet.
       if (
-        isToday &&
-        isDoseLogged(entries, due.medication.id, due.schedule.id)
+        loggedEntry &&
+        isDoseLogged(loggedEntry, due.medication.id, due.schedule.id)
       ) {
         continue;
       }
@@ -647,7 +652,9 @@ async function reconcileMedicationRemindersOnce(
     desiredKeys,
     snoozedContents,
     new Set(medications.map((m) => m.id)),
-    entries
+    entries,
+    medications,
+    tz
   );
 
   // A snoozed reminder is a verbatim copy of the notification the user tapped

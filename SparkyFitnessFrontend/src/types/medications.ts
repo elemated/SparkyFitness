@@ -40,6 +40,8 @@ export interface Medication {
   nutrients: MedicationNutrients;
   notes: string | null;
   source: string;
+  /** Set when the row came from a health store (Apple Health); the sync key. */
+  source_id?: string | null;
   prescriber?: string | null;
   pharmacy?: string | null;
   rx_number?: string | null;
@@ -47,6 +49,13 @@ export interface Medication {
   created_at: string;
   updated_at: string;
   schedules?: MedicationSchedule[] | CreateScheduleInput[];
+  /** Stock (#4413); see the shared Medication contract. */
+  stock_quantity?: number | null;
+  stock_counted_at?: string | null;
+  stock_units_per_dose?: number | null;
+  low_stock_threshold?: number | null;
+  low_stock_days?: number | null;
+  stock_remaining?: number | null;
 }
 
 export interface MedicationSchedule {

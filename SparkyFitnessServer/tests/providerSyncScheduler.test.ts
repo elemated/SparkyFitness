@@ -6,6 +6,7 @@ import garminService from '../services/garminService.js';
 import fitbitService from '../services/fitbitService.js';
 import corosService from '../services/corosService.js';
 import ouraService from '../services/ouraService.js';
+import huaweiService from '../services/huaweiService.js';
 import stravaService from '../services/stravaService.js';
 import googleHealthService from '../services/googleHealthService.js';
 import hevyService from '../integrations/hevy/hevyService.js';
@@ -64,6 +65,10 @@ vi.mock('../services/corosService.js', () => ({
 
 vi.mock('../services/ouraService.js', () => ({
   default: { syncOuraData: vi.fn() },
+}));
+
+vi.mock('../services/huaweiService.js', () => ({
+  default: { syncHuaweiData: vi.fn() },
 }));
 
 vi.mock('../services/stravaService.js', () => ({
@@ -136,14 +141,15 @@ describe('providerSyncScheduler', () => {
     vi.useRealTimers();
   });
 
-  it('contains configurations for all 12 providers', () => {
-    expect(PROVIDER_SYNC_CONFIGS).toHaveLength(12);
+  it('contains configurations for all 13 providers', () => {
+    expect(PROVIDER_SYNC_CONFIGS).toHaveLength(13);
     const providerNames = PROVIDER_SYNC_CONFIGS.map((c) => c.name);
     expect(providerNames).toEqual([
       'Withings',
       'Garmin',
       'Fitbit',
       'Oura',
+      'Huawei Health',
       'Strava',
       'Polar',
       'COROS',
@@ -176,6 +182,9 @@ describe('providerSyncScheduler', () => {
         sync_frequency: 'manual',
       } as never,
     ]);
+    vi.mocked(withingsServiceCentral.syncWithingsData).mockResolvedValueOnce({
+      failedRequiredFetches: [],
+    } as never);
 
     const withingsConfig = PROVIDER_SYNC_CONFIGS.find(
       (c) => c.name === 'Withings'
@@ -191,6 +200,31 @@ describe('providerSyncScheduler', () => {
     expect(
       externalProviderRepository.updateProviderLastSync
     ).toHaveBeenCalledWith('p-1', expect.any(Date));
+  });
+
+  it('leaves last_sync_at alone when a required Withings fetch failed', async () => {
+    vi.mocked(externalProviderRepository.getProvidersByType).mockResolvedValue([
+      {
+        id: 'p-1',
+        user_id: 'u-1',
+        is_active: true,
+        sync_frequency: 'hourly',
+      } as never,
+    ]);
+    vi.mocked(withingsServiceCentral.syncWithingsData).mockResolvedValueOnce({
+      failedRequiredFetches: ['raw_measures'],
+    } as never);
+
+    await runProviderSync(
+      PROVIDER_SYNC_CONFIGS.find(
+        (c) => c.name === 'Withings'
+      ) as ProviderSyncConfig
+    );
+
+    expect(withingsServiceCentral.syncWithingsData).toHaveBeenCalledTimes(1);
+    expect(
+      externalProviderRepository.updateProviderLastSync
+    ).not.toHaveBeenCalled();
   });
 
   it('handles provider syncing for COROS', async () => {
@@ -449,6 +483,10 @@ describe('providerSyncScheduler', () => {
       sync: () => vi.mocked(ouraService.syncOuraData),
     },
     {
+      name: 'Huawei Health',
+      sync: () => vi.mocked(huaweiService.syncHuaweiData),
+    },
+    {
       name: 'Strava',
       sync: () => vi.mocked(stravaService.syncStravaData),
     },
@@ -517,6 +555,16 @@ describe('providerSyncScheduler', () => {
           failedRequiredFetches: [],
           workoutsFailed: 2,
         } as never),
+    },
+    {
+      name: 'Huawei Health',
+      mockResult: () =>
+        vi.mocked(huaweiService.syncHuaweiData).mockResolvedValueOnce({
+          success: true,
+          source: 'live_api',
+          failedRequiredFetches: [],
+          workoutsFailed: 2,
+        }),
     },
     {
       name: 'Strava',
@@ -779,6 +827,22 @@ describe('providerSyncScheduler', () => {
     }
   );
 
+  it('syncs Hevy on demand whatever its automatic setting', async () => {
+    await PROVIDER_SYNC_CONFIGS.find((c) => c.name === 'Hevy')!.syncNow!({
+      id: 'p-hevy',
+      user_id: 'u-hevy',
+      is_active: true,
+      sync_frequency: 'manual',
+    });
+
+    expect(hevyService.syncHevyData).toHaveBeenCalledWith(
+      'u-hevy',
+      'u-hevy',
+      false,
+      'p-hevy'
+    );
+  });
+
   it('uses the generic daily gate for providers without a custom gate', async () => {
     vi.useFakeTimers({ toFake: ['Date'] });
     vi.setSystemTime(new Date('2026-10-24T08:00:00Z'));
@@ -850,8 +914,8 @@ describe('providerSyncScheduler', () => {
 
   it('registers cron jobs on startup for each configured provider', () => {
     const tasks = startProviderSyncSchedulers();
-    expect(tasks).toHaveLength(12);
-    expect(cron.schedule).toHaveBeenCalledTimes(12);
+    expect(tasks).toHaveLength(13);
+    expect(cron.schedule).toHaveBeenCalledTimes(13);
     expect(cron.schedule).toHaveBeenCalledWith(
       '0 * * * *',
       expect.any(Function),

@@ -35,6 +35,7 @@ const EXPECTED_TOOLS = [
   'sparky_compare_metrics',
   'sparky_daily_checkin_wizard',
   'sparky_detect_patterns',
+  'sparky_estimate_meal_description',
   'sparky_generate_coaching_plan',
   'sparky_get_30_day_trends',
   'sparky_get_barcode',
@@ -43,7 +44,6 @@ const EXPECTED_TOOLS = [
   'sparky_get_contextual_nudge',
   'sparky_get_daily_exercise_totals',
   'sparky_get_daily_report',
-  'sparky_get_dashboard',
   'sparky_get_day_status',
   'sparky_get_exercise_details',
   'sparky_get_exercise_diary',
@@ -58,13 +58,9 @@ const EXPECTED_TOOLS = [
   'sparky_get_integrations',
   'sparky_get_logging_streak',
   'sparky_get_nutrition_summary',
-  'sparky_get_recent_exercise_entries',
-  'sparky_get_recent_food_entries',
   'sparky_get_report',
   'sparky_get_sleep_science',
   'sparky_get_synced_data',
-  'sparky_list_exercises',
-  'sparky_list_foods',
   'sparky_log_food_photo',
   'sparky_manage_allergens',
   'sparky_manage_checkin',
@@ -82,10 +78,12 @@ const EXPECTED_TOOLS = [
   'sparky_manage_symptoms',
   'sparky_manage_water_containers',
   'sparky_manage_workout_plans',
+  'sparky_manage_workout_splits',
   'sparky_review_calorie_target',
   'sparky_scan_label',
   'sparky_search_exercises',
   'sparky_search_foods',
+  'sparky_sync_providers',
 ].sort();
 
 // The 'core' profile (used for Ollama and other small/local models): the
@@ -112,11 +110,7 @@ const EXPECTED_CORE_TOOLS = [
   'sparky_get_food_usage',
   'sparky_get_goal_snapshot',
   'sparky_get_nutrition_summary',
-  'sparky_get_recent_exercise_entries',
-  'sparky_get_recent_food_entries',
   'sparky_get_sleep_science',
-  'sparky_list_exercises',
-  'sparky_list_foods',
   'sparky_manage_allergens',
   'sparky_manage_checkin',
   'sparky_manage_custom_nutrients',
@@ -130,6 +124,7 @@ const EXPECTED_CORE_TOOLS = [
   'sparky_manage_symptoms',
   'sparky_manage_water_containers',
   'sparky_manage_workout_plans',
+  'sparky_manage_workout_splits',
   'sparky_search_exercises',
   'sparky_search_foods',
 ].sort();
@@ -202,6 +197,7 @@ describe('chat tool actor', () => {
       'sparky_compare_metrics',
       'sparky_food_assistant_state',
       'sparky_get_blood_alcohol',
+      'sparky_sync_providers',
     ];
     const run = vi.mocked(withFixedActor);
     const original = run.getMockImplementation();
@@ -235,6 +231,7 @@ describe('chat tool actor', () => {
     'sparky_compare_metrics',
     'sparky_food_assistant_state',
     'sparky_get_blood_alcohol',
+    'sparky_sync_providers',
   ])("refuses %s in a family member's account", async (name) => {
     vi.mocked(withFixedActor).mockClear();
     const { tools } = buildChatToolSurface('target-4', 'UTC', {
@@ -547,13 +544,17 @@ describe('buildChatToolSurface', () => {
     }
   });
 
-  it('indexes every composed tool name under exactly one category', () => {
+  // The day status is food's, and also what is left of the reports category's
+  // dashboard (#4138), so choosing either one still offers it.
+  it('indexes every composed tool name under one category, the day status under two', () => {
     const { toolNamesByCategory } = buildChatToolSurface('surface-user', 'UTC');
     const indexed = Object.values(toolNamesByCategory).flat();
-    // Every domain tool (i.e. every tool except the escalation tool) is
-    // indexed exactly once.
-    expect(indexed.sort()).toEqual(EXPECTED_TOOLS.slice().sort());
-    expect(new Set(indexed).size).toBe(indexed.length);
+    // Every domain tool, i.e. every tool except the escalation tool.
+    expect(indexed.sort()).toEqual(
+      [...EXPECTED_TOOLS, 'sparky_get_day_status'].sort()
+    );
+    expect(toolNamesByCategory.food).toContain('sparky_get_day_status');
+    expect(toolNamesByCategory.reports).toContain('sparky_get_day_status');
   });
 
   it('memoizes per user/tz and returns a fresh surface for a different key', () => {

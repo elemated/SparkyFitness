@@ -26,6 +26,7 @@ import type {
 import type {
   CustomCategory,
   CustomMeasurementEntry,
+  CustomMeasurementRangeRow,
   LatestManualCustomEntry,
   SaveCustomCategoryPayload,
   SaveCustomMeasurementPayload,
@@ -358,21 +359,25 @@ export const fetchLatestManualCustomEntriesOnOrBefore = async (
  * `undefined` fields are stripped by `JSON.stringify` and left unchanged
  * server-side. Pass `null` to explicitly clear a previously-saved value.
  */
-export const upsertCheckIn = async (params: {
-  entryDate: string;
-  weight?: number | null;
-  neck?: number | null;
-  waist?: number | null;
-  hips?: number | null;
-  steps?: number | null;
-  height?: number | null;
-  bodyFatPercentage?: number | null;
-  muscleMassKg?: number | null;
-  boneMassKg?: number | null;
-  bodyWaterPercentage?: number | null;
-  bmr?: number | null;
-}): Promise<CheckInMeasurement> => {
+export const upsertCheckIn = async (
+  params: {
+    entryDate: string;
+    weight?: number | null;
+    neck?: number | null;
+    waist?: number | null;
+    hips?: number | null;
+    steps?: number | null;
+    height?: number | null;
+    bodyFatPercentage?: number | null;
+    muscleMassKg?: number | null;
+    boneMassKg?: number | null;
+    bodyWaterPercentage?: number | null;
+    bmr?: number | null;
+  },
+  serverConfig?: ServerConfig
+): Promise<CheckInMeasurement> => {
   return apiFetch<CheckInMeasurement>({
+    serverConfig,
     endpoint: '/api/measurements/check-in',
     serviceName: 'Measurements API',
     operation: 'upsert check-in',
@@ -394,19 +399,24 @@ export const upsertCheckIn = async (params: {
   });
 };
 
-export const fetchCustomCategories = async (): Promise<CustomCategory[]> => {
+export const fetchCustomCategories = async (
+  serverConfig?: ServerConfig
+): Promise<CustomCategory[]> => {
   return apiFetch<CustomCategory[]>({
     endpoint: '/api/measurements/custom-categories',
+    serverConfig,
     serviceName: 'Measurements API',
     operation: 'fetch custom categories',
   });
 };
 
 export const createCustomCategory = async (
-  payload: SaveCustomCategoryPayload
+  payload: SaveCustomCategoryPayload,
+  serverConfig?: ServerConfig
 ): Promise<CustomCategory> => {
   return apiFetch<CustomCategory>({
     endpoint: '/api/measurements/custom-categories',
+    serverConfig,
     serviceName: 'Measurements API',
     operation: 'create custom category',
     method: 'POST',
@@ -444,8 +454,8 @@ export const fetchCustomMeasurementsRange = async (
   categoryId: string,
   startDate: string,
   endDate: string
-): Promise<CustomMeasurementEntry[]> => {
-  return apiFetch<CustomMeasurementEntry[]>({
+): Promise<CustomMeasurementRangeRow[]> => {
+  return apiFetch<CustomMeasurementRangeRow[]>({
     endpoint: `/api/measurements/custom-measurements-range/${encodeURIComponent(categoryId)}/${startDate}/${endDate}`,
     serviceName: 'Measurements API',
     operation: 'fetch custom measurements range',
@@ -460,9 +470,15 @@ export const fetchCustomMeasurementsRange = async (
 export const fetchDailyVo2Max = async (
   startDate: string,
   endDate: string
-): Promise<{ entry_date: string; vo2_max: number | null }[]> => {
+): Promise<
+  { entry_date: string; vo2_max: number | null; source_provider?: string }[]
+> => {
   const response = await apiFetch<{
-    data: { entry_date: string; vo2_max: number | null }[];
+    data: {
+      entry_date: string;
+      vo2_max: number | null;
+      source_provider?: string;
+    }[];
   }>({
     endpoint: `/api/generic-health/metrics?startDate=${startDate}&endDate=${endDate}`,
     serviceName: 'Measurements API',
@@ -498,11 +514,42 @@ export const fetchDailyHeartRateMetrics = async (
   return response?.data ?? [];
 };
 
+/** The watch training figures in one day's health metrics row. */
+export interface DailyWatchMetricsRow {
+  entry_date: string;
+  source_provider?: string;
+  recovery_time_hours?: number | null;
+  endurance_score?: number | null;
+  hill_score?: number | null;
+  /** Garmin's intensity minutes for the day (vigorous minutes count twice). */
+  exercise_minutes?: number | null;
+}
+
+/**
+ * Recovery time, endurance score, hill score and intensity minutes from the
+ * daily health metrics, which Garmin fills on each sync. The server carries
+ * the latest earlier endurance and hill score onto a day that has a row but
+ * no reading of its own.
+ */
+export const fetchDailyWatchMetrics = async (
+  startDate: string,
+  endDate: string
+): Promise<DailyWatchMetricsRow[]> => {
+  const response = await apiFetch<{ data: DailyWatchMetricsRow[] }>({
+    endpoint: `/api/generic-health/metrics?startDate=${startDate}&endDate=${endDate}`,
+    serviceName: 'Measurements API',
+    operation: 'fetch daily watch training metrics',
+  });
+  return response?.data ?? [];
+};
+
 export const fetchCustomMeasurementsByDate = async (
   date: string,
-  byTimestamp = false
+  byTimestamp = false,
+  serverConfig?: ServerConfig
 ): Promise<CustomMeasurementEntry[]> => {
   return apiFetch<CustomMeasurementEntry[]>({
+    serverConfig,
     endpoint: `/api/measurements/custom-entries/${date}${byTimestamp ? '?byTimestamp=true' : ''}`,
     serviceName: 'Measurements API',
     operation: 'fetch custom measurements by date',
@@ -510,9 +557,11 @@ export const fetchCustomMeasurementsByDate = async (
 };
 
 export const saveCustomMeasurement = async (
-  payload: SaveCustomMeasurementPayload
+  payload: SaveCustomMeasurementPayload,
+  serverConfig?: ServerConfig
 ): Promise<CustomMeasurementEntry> => {
   return apiFetch<CustomMeasurementEntry>({
+    serverConfig,
     endpoint: '/api/measurements/custom-entries',
     serviceName: 'Measurements API',
     operation: 'save custom measurement',
@@ -529,8 +578,12 @@ export const saveCustomMeasurement = async (
   });
 };
 
-export const deleteCustomMeasurement = async (id: string): Promise<void> => {
+export const deleteCustomMeasurement = async (
+  id: string,
+  serverConfig?: ServerConfig
+): Promise<void> => {
   return apiFetch<void>({
+    serverConfig,
     endpoint: `/api/measurements/custom-entries/${id}`,
     serviceName: 'Measurements API',
     operation: 'delete custom measurement',
@@ -648,6 +701,25 @@ export const deleteWaterIntakeLogEntry = async (
     serviceName: 'Measurements API',
     operation: 'delete water intake log entry',
     method: 'DELETE',
+    serverConfig,
+  });
+};
+
+/**
+ * Updates the logged timestamp of one drink. The server also moves any linked
+ * food entry's `entry_time` inside the same transaction.
+ */
+export const updateWaterIntakeLogTime = async (
+  id: string,
+  loggedAt: string,
+  serverConfig?: ServerConfig
+): Promise<WaterIntakeLogEntry> => {
+  return apiFetch<WaterIntakeLogEntry>({
+    endpoint: `/api/v2/measurements/water-intake/log/${encodeURIComponent(id)}`,
+    serviceName: 'Measurements API',
+    operation: 'update water intake log time',
+    method: 'PATCH',
+    body: { loggedAt },
     serverConfig,
   });
 };

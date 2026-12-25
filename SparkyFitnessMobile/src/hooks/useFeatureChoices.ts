@@ -10,8 +10,39 @@ import {
 import { addLog } from '../services/LogService';
 import type { ServerConfig } from '../services/storage';
 import { featureChoicesQueryKey } from './queryKeys';
+import { CACHE_COLLECTIONS, SINGLE_DOCUMENT_KEY } from '../offline/collections';
+import { keptRead } from '../offline/wellnessReads';
+import { accountGeneration } from '../offline/accountGeneration';
+import { putCacheRows } from '../offline/cacheStore';
+import {
+  featureChoiceWrites,
+  inFeatureChoiceOrder,
+  noteFeatureChoiceWrite,
+  writeUnlessChanged,
+} from '../offline/featureChoiceWrites';
+import { getOfflineDb } from '../offline/db';
 import { startedOn } from './queryOwner';
 import { serverOnScreen } from './serverOnScreen';
+
+/** Keeps a saved change for the next start without a connection. */
+async function saveFeatureChoices(
+  value: unknown,
+  serverConfigId: string
+): Promise<void> {
+  noteFeatureChoiceWrite();
+  const account = accountGeneration();
+  try {
+    const db = await getOfflineDb();
+    await inFeatureChoiceOrder(async () => {
+      if (accountGeneration() !== account) return;
+      await putCacheRows(db, serverConfigId, CACHE_COLLECTIONS.featureChoices, [
+        { key: SINGLE_DOCUMENT_KEY, payload: { value } },
+      ]);
+    });
+  } catch (error) {
+    addLog(`Feature choices not saved on the phone: ${error}`, 'WARNING');
+  }
+}
 
 /**
  * The person's explicit feature choices (#3487), both platforms; the app
@@ -23,7 +54,22 @@ import { serverOnScreen } from './serverOnScreen';
 export function useFeatureChoicesQuery() {
   return useQuery({
     queryKey: featureChoicesQueryKey,
-    queryFn: fetchFeatureChoices,
+    // Saved on the phone, so a feature turned off stays hidden offline.
+    queryFn: () => {
+      const readUnder = featureChoiceWrites();
+      const account = accountGeneration();
+      return keptRead(
+        CACHE_COLLECTIONS.featureChoices,
+        SINGLE_DOCUMENT_KEY,
+        fetchFeatureChoices,
+        undefined,
+        (write) =>
+          // The write can wait its turn, and the account change meanwhile.
+          writeUnlessChanged(readUnder, async () => {
+            if (accountGeneration() === account) await write();
+          })
+      );
+    },
   });
 }
 
@@ -43,8 +89,10 @@ interface ChoiceChange {
 
 /**
  * Turns one feature on or off in this app. Saves run one at a time, so a
- * quick off and on lands in order; each cancels a read already on its way (it
- * answers with the choices from before). A change goes to the account it was
+ * quick off and on lands in order; each cancels a read already on its way
+ * when the change is made, and one still on its way when it answers (either
+ * may answer with the choices from before), then reads them again if it
+ * dropped one. A change goes to the account it was
  * made for, never one switched to meanwhile, and an answer that arrives after
  * another account or server took over is dropped. `useAuth` clears the cache
  * on a switch, mutations included, so a save still queued then is not sent.
@@ -73,8 +121,21 @@ export function useSetMobileFeatureChoice() {
       await queryClient.cancelQueries({ queryKey: featureChoicesQueryKey });
     },
     onSuccess: (data, change) => {
-      if (change.started.isCurrent()) {
-        queryClient.setQueryData(featureChoicesQueryKey, data);
+      if (!change.started.isCurrent()) return;
+      // A read started while the change was being sent may answer with the
+      // choices from before it, and would replace these: it is dropped. The
+      // server may also have answered it after the change, with something
+      // newer (made on another phone meanwhile), so the choices are read
+      // again; that read starts after the change was saved.
+      const dropsARead =
+        queryClient.isFetching({ queryKey: featureChoicesQueryKey }) > 0;
+      void queryClient.cancelQueries({ queryKey: featureChoicesQueryKey });
+      queryClient.setQueryData(featureChoicesQueryKey, data);
+      void saveFeatureChoices(data, change.serverConfig.id);
+      if (dropsARead) {
+        void queryClient.invalidateQueries({
+          queryKey: featureChoicesQueryKey,
+        });
       }
     },
     onError: showSaveFailed,

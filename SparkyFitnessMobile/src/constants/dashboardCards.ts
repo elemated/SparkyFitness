@@ -3,6 +3,7 @@ import type { FeatureKey } from '@workspace/shared';
 
 export const DASHBOARD_CARD_KEYS = [
   'calorieRing',
+  'dailyScores',
   'askSparky',
   'macros',
   'exercise',
@@ -19,6 +20,7 @@ export const DASHBOARD_CARD_KEYS = [
   'healthTrends',
   'mindfulness',
   'oralCare',
+  'routines',
   'labResults',
   'challenges',
 ] as const;
@@ -37,6 +39,9 @@ export const DASHBOARD_CARD_FEATURES: Partial<
   medications: 'medications',
   labResults: 'labResults',
   oralCare: 'oralCare',
+  routines: 'routines',
+  symptoms: 'symptoms',
+  fasting: 'fasting',
   mindfulness: 'mindfulness',
 };
 
@@ -81,10 +86,14 @@ export const DASHBOARD_CARD_TITLES: Record<
     t('dashboardSettings.mindfulness', { defaultValue: 'Mindfulness' }),
   oralCare: (t) =>
     t('dashboardSettings.oralCare', { defaultValue: 'Oral care' }),
+  routines: (t) =>
+    t('dashboardSettings.routines', { defaultValue: 'Routines' }),
   labResults: (t) =>
     t('dashboardSettings.labResults', { defaultValue: 'Lab Results' }),
   challenges: (t) =>
     t('dashboardSettings.challenges', { defaultValue: 'Challenges' }),
+  dailyScores: (t) =>
+    t('dashboardSettings.dailyScores', { defaultValue: 'Daily Scores' }),
 };
 
 export const DASHBOARD_CARD_SUBTITLES: Record<
@@ -162,6 +171,10 @@ export const DASHBOARD_CARD_SUBTITLES: Record<
     t('dashboardSettings.oralCareSubtitle', {
       defaultValue: 'Show brushing against your goal and your streak',
     }),
+  routines: (t) =>
+    t('dashboardSettings.routinesSubtitle', {
+      defaultValue: "Show today's routines to tick off, with their streaks",
+    }),
   labResults: (t) =>
     t('dashboardSettings.labResultsSubtitle', {
       defaultValue: 'Show your latest lab results and which are out of range',
@@ -169,5 +182,10 @@ export const DASHBOARD_CARD_SUBTITLES: Record<
   challenges: (t) =>
     t('dashboardSettings.challengesSubtitle', {
       defaultValue: 'Show your place in the challenges you are in',
+    }),
+  dailyScores: (t) =>
+    t('dashboardSettings.dailyScoresSubtitle', {
+      defaultValue:
+        'Show Recovery, Strain and Sleep scores against your own history',
     }),
 };

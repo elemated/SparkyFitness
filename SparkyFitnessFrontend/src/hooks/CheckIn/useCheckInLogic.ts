@@ -3,12 +3,17 @@ import { useTranslation } from 'react-i18next';
 import { parseISO } from 'date-fns';
 import { toast } from '@/hooks/use-toast';
 import { usePreferences } from '@/contexts/PreferencesContext';
-import { getMostRecentMeasurement } from '@/api/CheckIn/checkInService';
 import {
-  calculateBodyFatBmi,
-  calculateBodyFatNavy,
+  calculateBodyFatPercentage,
+  computeDerivedBodyIndices,
+  resolveBodyFatInputs,
+  type BodyFatCalculationFailure,
+  type BodyFatGender,
+  type BodyFatMeasurementInputs,
+  type DerivedBodyIndices,
 } from '@/services/bodyCompositionService';
-import { userManagementService } from '@/api/Admin/userManagementService';
+import { useProfileQuery } from '@/hooks/Settings/useProfile';
+import { usePregnancyOverview } from '@/hooks/usePregnancy';
 import {
   useCustomCategories,
   useDeleteCustomMeasurementMutation,
@@ -33,6 +38,7 @@ import {
   useDeleteFastMutation,
 } from '@/hooks/Fasting/useFasting';
 import { CheckInPlaceholders, CombinedMeasurement } from '@/types/checkin';
+import type { FastingLog } from '@/types/fasting';
 import type { MoodEntry } from '@/types/mood';
 import {
   buildCheckinCreateBody,
@@ -46,13 +52,17 @@ import {
   CustomMeasurementsResponse,
   UpdateCheckInMeasurementsRequest,
   UpdateCustomMeasurementsRequest,
-  calculateAge,
+  ageFromDateOfBirth,
+  isRawSeriesCategory,
   withoutHiddenCategories,
 } from '@workspace/shared';
 import { useAuth } from '../useAuth';
+import { useActiveUser } from '@/contexts/ActiveUserContext';
 import { useWebFeatures } from '@/hooks/Settings/useWebFeatures';
 import { useSearchParams } from 'react-router-dom';
-import { addDays, todayInZone } from '@workspace/shared';
+import { isManualSeriesRow } from '@/utils/rawStressSeries';
+import { addDays, isWithinPregnancy, todayInZone } from '@workspace/shared';
+import { sortRecentMeasurements } from '@/utils/recentMeasurements';
 
 /**
  * Builds the check-in upsert payload with per-field edit semantics:
@@ -122,6 +132,8 @@ export function buildCheckInMeasurementsPayload(
   return payload;
 }
 
+const NO_FASTS: FastingLog[] = [];
+
 function useDerivedState<T>(derivedValue: T, selectedDate: string) {
   const [stateMap, setStateMap] = useState<Record<string, T>>({});
 
@@ -151,6 +163,7 @@ function useDerivedState<T>(derivedValue: T, selectedDate: string) {
 export const useCheckInLogic = (currentUserId: string | undefined) => {
   const { t } = useTranslation();
   const { user } = useAuth();
+  const { isActingOnBehalf } = useActiveUser();
   const {
     weightUnit: defaultWeightUnit,
     measurementUnit: defaultMeasurementUnit,
@@ -196,9 +209,16 @@ export const useCheckInLogic = (currentUserId: string | undefined) => {
   // The reproductive Health categories leave the check-in while cycle is
   // turned off (Settings > Features). Saving only touches listed categories,
   // so their data is kept; Settings > Custom Categories still lists them.
-  const { hiddenCustomCategories } = useWebFeatures();
+  // Raw data series (Garmin's "Raw Stress Data") are never check-in fields:
+  // a sync writes a whole day of readings there for the stress chart, and a
+  // value saved here would be a second, manual series for the same day.
+  const { hiddenCustomCategories, isShown } = useWebFeatures();
   const customCategories = useMemo(
-    () => withoutHiddenCategories(allCustomCategories, hiddenCustomCategories),
+    () =>
+      withoutHiddenCategories(
+        allCustomCategories,
+        hiddenCustomCategories
+      ).filter((category) => !isRawSeriesCategory(category)),
     [allCustomCategories, hiddenCustomCategories]
   );
   // Form values come from what was actually recorded on the selected date;
@@ -220,7 +240,14 @@ export const useCheckInLogic = (currentUserId: string | undefined) => {
     startDate,
     endDate
   );
-  const { data: recentFasting = [] } = useFastingHistory(10, 0);
+  // Recent Fasts leaves the check-in while fasting is turned off (Settings >
+  // Features): the history is not fetched, and fasts already cached take no
+  // rows from the list below.
+  const showFasting = isShown('fasting');
+  const { data: fastingHistory = NO_FASTS } = useFastingHistory(10, 0, {
+    enabled: showFasting,
+  });
+  const recentFasting = showFasting ? fastingHistory : NO_FASTS;
 
   /**
    * Per-category previous values, keyed by category id.
@@ -404,12 +431,106 @@ export const useCheckInLogic = (currentUserId: string | undefined) => {
     [latestCheckIn]
   );
 
+  // Derived body indices (#4440): computed on read from the values in the
+  // form, falling back to the latest recorded value (the placeholders) for a
+  // field left empty, through the resolver Calculate also uses, so a day with
+  // only a weight still gets a BMI from the height recorded earlier. Height has
+  // no profile field to fall back to.
+  // Sex and age-at-the-selected-date come from the profile; age is worked out
+  // at the entry's date, not today, so history keeps the age it had then.
+  const { data: profile } = useProfileQuery(currentUserId);
+  // The adult BMI category does not apply in pregnancy (the numeric BMI still
+  // shows), so it is hidden until pregnancy is ruled out: for a profile that
+  // is not male, only once the overview has loaded. Pregnancy data is
+  // owner-only, so someone acting for the person can never rule it out and
+  // sees no category at all, which gives nothing about a pregnancy away.
+  const couldBePregnant = profile?.gender !== 'male';
+  const { data: pregnancyOverview } = usePregnancyOverview(selectedDate, {
+    enabled: !!profile && couldBePregnant && !isActingOnBehalf,
+    silent: true,
+  });
+  const ageYears = ageFromDateOfBirth(profile?.date_of_birth, selectedDate);
+  const formInputs: BodyFatMeasurementInputs = useMemo(() => {
+    const numberOrNull = (formValue: string) => {
+      const parsed = parseFloat(formValue);
+      return Number.isFinite(parsed) ? parsed : null;
+    };
+    return {
+      weightKg: numberOrNull(weight),
+      heightCm: numberOrNull(height),
+      waistCm: numberOrNull(waist),
+      neckCm: numberOrNull(neck),
+      hipsCm: numberOrNull(hips),
+    };
+  }, [weight, height, waist, neck, hips]);
+  const recentInputs: BodyFatMeasurementInputs = useMemo(
+    () => ({
+      weightKg: placeholders.weight,
+      heightCm: placeholders.height,
+      waistCm: placeholders.waist,
+      neckCm: placeholders.neck,
+      hipsCm: placeholders.hips,
+    }),
+    [placeholders]
+  );
+  const derivedIndices: DerivedBodyIndices = useMemo(() => {
+    const gender: BodyFatGender | null =
+      profile?.gender === 'male' || profile?.gender === 'female'
+        ? profile.gender
+        : null;
+    const pregnancyRuledOut =
+      !!profile &&
+      (!couldBePregnant ||
+        (!isActingOnBehalf &&
+          !!pregnancyOverview &&
+          !(
+            pregnancyOverview.pregnancy &&
+            isWithinPregnancy(pregnancyOverview.pregnancy, selectedDate)
+          )));
+    return computeDerivedBodyIndices({
+      ...resolveBodyFatInputs({
+        useRecent: true,
+        formValues: formInputs,
+        recentValues: recentInputs,
+      }),
+      gender,
+      ageYears,
+      pregnant: !pregnancyRuledOut,
+      bodyFatAlgorithm,
+    });
+  }, [
+    formInputs,
+    recentInputs,
+    ageYears,
+    profile,
+    selectedDate,
+    pregnancyOverview,
+    couldBePregnant,
+    isActingOnBehalf,
+    bodyFatAlgorithm,
+  ]);
+
   const recentMeasurements = useMemo(() => {
     const allMeasurements: CombinedMeasurement[] = [];
 
     recentCustom.forEach((m) => {
       if (hiddenCustomCategories.has(m.custom_categories?.name ?? '')) return;
-      const category = customCategories.find((c) => c.id === m.category_id);
+      // A synced raw data series (Garmin's "Raw Stress Data") is chart data
+      // and stays out. A row saved by hand (source 'manual': a copy the
+      // check-in field saved before #3848, or a value from the app or the chat
+      // tools) is listed, summarised by RecentActivity, so it can be deleted.
+      // Its category comes with the row, so it is summarised, never printed,
+      // even before the category list has loaded, when that list failed or
+      // when it lacks the category.
+      const rawSeries = isRawSeriesCategory(m.custom_categories);
+      if (rawSeries && !isManualSeriesRow(m)) return;
+      const category = rawSeries
+        ? (allCustomCategories.find((c) => c.id === m.category_id) ??
+          (m.custom_categories && {
+            ...m.custom_categories,
+            id: m.category_id,
+          }))
+        : customCategories.find((c) => c.id === m.category_id);
       allMeasurements.push({
         id: m.id,
         entry_date: m.entry_date.toString(),
@@ -530,14 +651,9 @@ export const useCheckInLogic = (currentUserId: string | undefined) => {
       });
     });
 
-    allMeasurements.sort((a, b) => {
-      return (
-        new Date(b.entry_timestamp).getTime() -
-        new Date(a.entry_timestamp).getTime()
-      );
-    });
-
-    return allMeasurements.slice(0, 20);
+    return sortRecentMeasurements(allMeasurements, (timestamp) =>
+      formatDateInUserTimezone(timestamp, 'HH:mm:ss')
+    ).slice(0, 20);
   }, [
     recentCustom,
     recentStandard,
@@ -545,6 +661,7 @@ export const useCheckInLogic = (currentUserId: string | undefined) => {
     defaultWeightUnit,
     defaultMeasurementUnit,
     formatDateInUserTimezone,
+    allCustomCategories,
     customCategories,
     hiddenCustomCategories,
   ]);
@@ -708,124 +825,79 @@ export const useCheckInLogic = (currentUserId: string | undefined) => {
     }
   };
 
-  const handleCalculateBodyFat = async () => {
+  const bodyFatFailureMessage = (reason: BodyFatCalculationFailure): string => {
+    switch (reason) {
+      case 'profile-required':
+        return t(
+          'checkIn.bodyFatProfileRequired',
+          'Set your gender in your profile to use this calculation.'
+        );
+      case 'bmi-required-fields':
+        return t(
+          'checkIn.bmiMethodRequiredFields',
+          'Weight, height, age, and gender are required for BMI Method.'
+        );
+      case 'navy-required-fields':
+        return t(
+          'checkIn.usNavyMethodRequiredFields',
+          'Gender, height, waist, neck, and (if female) hips measurements are required for U.S. Navy Method.'
+        );
+      case 'uncomputable':
+        return t(
+          'checkIn.bodyFatUncomputable',
+          'These measurements do not produce a valid body fat percentage. Check the waist, neck, height, and hips values.'
+        );
+    }
+  };
+
+  // Only fills the field; saving stays with the person.
+  const handleCalculateBodyFat = () => {
     if (!currentUserId) return;
 
-    try {
-      const userProfile = await userManagementService.getUserProfile();
+    if (!profile) {
+      toast({
+        title: t('common.error', 'Error'),
+        description: t(
+          'checkIn.couldNotLoadUserProfileOrPrefs',
+          'Could not load user profile or preferences for calculation.'
+        ),
+        variant: 'destructive',
+      });
+      return;
+    }
 
-      if (!userProfile) {
-        toast({
-          title: t('common.error', 'Error'),
-          description: t(
-            'checkIn.couldNotLoadUserProfileOrPrefs',
-            'Could not load user profile or preferences for calculation.'
-          ),
-          variant: 'destructive',
-        });
-        return;
-      }
+    const result = calculateBodyFatPercentage({
+      algorithm: bodyFatAlgorithm,
+      gender: profile.gender,
+      age: ageYears,
+      inputs: resolveBodyFatInputs({
+        useRecent: useMostRecentForCalculation,
+        formValues: formInputs,
+        recentValues: recentInputs,
+      }),
+    });
 
-      const age = userProfile.date_of_birth
-        ? calculateAge(userProfile.date_of_birth, timezone)
-        : 0;
-      const gender = userProfile.gender;
-
-      let weightKg: number;
-      let heightCm: number;
-      let waistCm: number;
-      let neckCm: number;
-      let hipsCm: number;
-
-      if (useMostRecentForCalculation) {
-        const [
-          recentWeight,
-          recentHeight,
-          recentWaist,
-          recentNeck,
-          recentHips,
-        ] = await Promise.all([
-          getMostRecentMeasurement('weight'),
-          getMostRecentMeasurement('height'),
-          getMostRecentMeasurement('waist'),
-          getMostRecentMeasurement('neck'),
-          getMostRecentMeasurement('hips'),
-        ]);
-
-        weightKg = recentWeight?.weight ?? parseFloat(weight);
-        heightCm = recentHeight?.height ?? parseFloat(height);
-        waistCm = recentWaist?.waist ?? parseFloat(waist);
-        neckCm = recentNeck?.neck ?? parseFloat(neck);
-        hipsCm = recentHips?.hips ?? parseFloat(hips);
-      } else {
-        weightKg = parseFloat(weight);
-        heightCm = parseFloat(height);
-        waistCm = parseFloat(waist);
-        neckCm = parseFloat(neck);
-        hipsCm = parseFloat(hips);
-      }
-
-      let bfp = 0;
-      let errorMessage = '';
-
-      if (bodyFatAlgorithm === 'BMI Method') {
-        if (isNaN(weightKg) || isNaN(heightCm) || age === 0 || !gender) {
-          errorMessage = t(
-            'checkIn.bmiMethodRequiredFields',
-            'Weight, height, age, and gender are required for BMI Method.'
-          );
-        } else {
-          bfp = calculateBodyFatBmi(weightKg, heightCm, age, gender);
-        }
-      } else {
-        if (
-          !gender ||
-          isNaN(heightCm) ||
-          isNaN(waistCm) ||
-          isNaN(neckCm) ||
-          (gender === 'female' && isNaN(hipsCm))
-        ) {
-          errorMessage = t(
-            'checkIn.usNavyMethodRequiredFields',
-            'Gender, height, waist, neck, and (if female) hips measurements are required for U.S. Navy Method.'
-          );
-        } else {
-          bfp = calculateBodyFatNavy(gender, heightCm, waistCm, neckCm, hipsCm);
-        }
-      }
-
-      if (errorMessage) {
-        toast({
-          title: t('common.error', 'Error'),
-          description: t(
-            'checkIn.failedToCalculateBodyFatWithError',
-            'Failed to calculate body fat: {{error}}',
-            { error: errorMessage }
-          ),
-          variant: 'destructive',
-        });
-      } else {
-        setBodyFatPercentage(bfp.toFixed(2));
-        toast({
-          title: t('common.success', 'Success'),
-          description: t(
-            'checkIn.bodyFatCalculated',
-            'Body fat percentage calculated.'
-          ),
-        });
-      }
-    } catch (err: unknown) {
-      const errorMsg = err instanceof Error ? err.message : 'Unknown error';
+    if (!result.ok) {
       toast({
         title: t('common.error', 'Error'),
         description: t(
           'checkIn.failedToCalculateBodyFatWithError',
           'Failed to calculate body fat: {{error}}',
-          { error: errorMsg }
+          { error: bodyFatFailureMessage(result.reason) }
         ),
         variant: 'destructive',
       });
+      return;
     }
+
+    setBodyFatPercentage(result.percentage.toFixed(2));
+    toast({
+      title: t('common.success', 'Success'),
+      description: t(
+        'checkIn.bodyFatCalculated',
+        'Body fat percentage calculated.'
+      ),
+    });
   };
 
   return {
@@ -838,6 +910,8 @@ export const useCheckInLogic = (currentUserId: string | undefined) => {
     customNotes,
     customPlaceholders,
     customValues,
+    derivedIndices,
+    hasRecordedBodyFat: Number(existingCheckIn?.body_fat_percentage) > 0,
     handleCalculateBodyFat,
     handleDeleteMeasurementClick,
     handleSubmit,
